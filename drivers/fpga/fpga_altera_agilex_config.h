@@ -8,59 +8,61 @@
 
 #include <zephyr/kernel.h>
 
-#define MBOX_CMD_CODE_OFFSET 0x00
-#define MBOX_CMD_ID_MASK     0x7FF
+#define ALTERA_MBOX_CMD_CODE_OFFSET 0x00
+#define ALTERA_MBOX_CMD_ID_MASK     0x7FF
 
-#define MBOX_CMD_MODE_OFFSET 0x0B
-#define MBOX_CMD_MODE_MASK   0x800
+#define ALTERA_MBOX_CMD_MODE_OFFSET 0x0B
+#define ALTERA_MBOX_CMD_MODE_MASK   0x800
 
-#define MBOX_DATA_LEN_OFFSET 0x0C
-#define MBOX_DATA_LEN_MASK   0xFFF000
+#define ALTERA_MBOX_DATA_LEN_OFFSET 0x0C
+#define ALTERA_MBOX_DATA_LEN_MASK   0xFFF000
 
-#define RECONFIG_DIRECT_COUNT_OFFSET 0x00
-#define RECONFIG_DIRECT_COUNT_MASK   0xFF
+#define ALTERA_RECONFIG_DIRECT_COUNT_OFFSET 0x00
+#define ALTERA_RECONFIG_DIRECT_COUNT_MASK   0xFF
 
-#define RECONFIG_INDIRECT_ARG_OFFSET 0x08
-#define RECONFIG_INDIRECT_COUNT_MASK 0xFF00
+#define ALTERA_RECONFIG_INDIRECT_ARG_OFFSET 0x08
+#define ALTERA_RECONFIG_INDIRECT_COUNT_MASK 0xFF00
 
-#define RECONFIG_INDIRECT_RESPONSE_OFFSET 0x10
-#define RECONFIG_RESPONSE_COUNT_MASK	  0xFF0000
+#define ALTERA_RECONFIG_INDIRECT_RESPONSE_OFFSET 0x10
+#define ALTERA_RECONFIG_RESPONSE_COUNT_MASK      0xFF0000
 
-#define RECONFIG_DATA_MB_CMD_SIZE	   0x10
-#define RECONFIG_DATA_MB_CMD_INDIRECT_MODE 0x01
+#define ALTERA_RECONFIG_DATA_MB_CMD_SIZE          0x10
+#define ALTERA_RECONFIG_DATA_MB_CMD_INDIRECT_MODE 0x01
 
-#define RECONFIG_DATA_MB_CMD_LENGTH 0x03
+#define ALTERA_RECONFIG_DATA_MB_CMD_LENGTH 0x03
 
-#define RECONFIG_DATA_MB_CMD_DIRECT_COUNT      0x00
-#define RECONFIG_DATA_MB_CMD_INDIRECT_ARG      0x01
-#define RECONFIG_DATA_MB_CMD_INDIRECT_RESPONSE 0x00
-#define RECONFIG_STATUS_INTERVAL_DELAY_US      1000
-#define RECONFIG_STATUS_RETRY_COUNT            20
+#define ALTERA_RECONFIG_DATA_MB_CMD_DIRECT_COUNT      0x00
+#define ALTERA_RECONFIG_DATA_MB_CMD_INDIRECT_ARG      0x01
+#define ALTERA_RECONFIG_DATA_MB_CMD_INDIRECT_RESPONSE 0x00
+#define ALTERA_RECONFIG_STATUS_INTERVAL_DELAY_US      1000
+#define ALTERA_RECONFIG_STATUS_RETRY_COUNT            20
 /* First RECONFIG_DATA chunk must get an async reply; hang = SDM/ATF never responds */
-#define RECONFIG_DATA_CHUNK_TIMEOUT_MS         30000
+#define ALTERA_RECONFIG_DATA_CHUNK_TIMEOUT_MS         30000
 
-#define MBOX_CONFIG_STATUS_STATE_CONFIG	  0x10000000
-#define MBOX_CFGSTAT_VAB_BS_PREAUTH       0x20000000
+#define ALTERA_MBOX_CONFIG_STATUS_STATE_CONFIG 0x10000000
+#define ALTERA_MBOX_CFGSTAT_VAB_BS_PREAUTH     0x20000000
 
-#define FPGA_NOT_CONFIGURED_ERROR         0x02000004
+#define ALTERA_FPGA_NOT_CONFIGURED_ERROR 0x02000004
 
-#define MBOX_CFGSTAT_STATE_ERROR_HARDWARE 0xF0000005
-#define RECONFIG_SOFTFUNC_STATUS_CONF_DONE	  BIT(0)
-#define RECONFIG_SOFTFUNC_STATUS_INIT_DONE	  BIT(1)
-#define RECONFIG_SOFTFUNC_STATUS_SEU_ERROR	  BIT(3)
-#define RECONFIG_PIN_STATUS_NSTATUS		      BIT(31)
+#define ALTERA_MBOX_CFGSTAT_STATE_ERROR_HARDWARE  0xF0000005
+#define ALTERA_RECONFIG_SOFTFUNC_STATUS_CONF_DONE BIT(0)
+#define ALTERA_RECONFIG_SOFTFUNC_STATUS_INIT_DONE BIT(1)
+#define ALTERA_RECONFIG_SOFTFUNC_STATUS_SEU_ERROR BIT(3)
+#define ALTERA_RECONFIG_PIN_STATUS_NSTATUS        BIT(31)
 
-#define MBOX_REQUEST_HEADER(cmd_id, cmd_mode, len)                                                 \
-	((cmd_id << MBOX_CMD_CODE_OFFSET) & (MBOX_CMD_ID_MASK)) |                                  \
-		((cmd_mode << MBOX_CMD_MODE_OFFSET) & (MBOX_CMD_MODE_MASK)) |                      \
-		((len << MBOX_DATA_LEN_OFFSET) & (MBOX_DATA_LEN_MASK))
+#define ALTERA_MBOX_REQUEST_HEADER(cmd_id, cmd_mode, len)                                          \
+	((cmd_id << ALTERA_MBOX_CMD_CODE_OFFSET) & (ALTERA_MBOX_CMD_ID_MASK)) |                    \
+		((cmd_mode << ALTERA_MBOX_CMD_MODE_OFFSET) & (ALTERA_MBOX_CMD_MODE_MASK)) |        \
+		((len << ALTERA_MBOX_DATA_LEN_OFFSET) & (ALTERA_MBOX_DATA_LEN_MASK))
 
-#define MBOX_RECONFIG_REQUEST_DATA_FORMAT(direct_count, indirect_arg_count, response_arg_count)    \
-	((direct_count << RECONFIG_DIRECT_COUNT_OFFSET) & (RECONFIG_DIRECT_COUNT_MASK)) |          \
-		((indirect_arg_count << RECONFIG_INDIRECT_ARG_OFFSET) &                            \
-		 (RECONFIG_INDIRECT_COUNT_MASK)) |                                                 \
-		((response_arg_count << RECONFIG_INDIRECT_RESPONSE_OFFSET) &                       \
-		 (RECONFIG_RESPONSE_COUNT_MASK))
+#define ALTERA_MBOX_RECONFIG_REQUEST_DATA_FORMAT(direct_count, indirect_arg_count,                 \
+						 response_arg_count)                               \
+	((direct_count << ALTERA_RECONFIG_DIRECT_COUNT_OFFSET) &                                   \
+	 (ALTERA_RECONFIG_DIRECT_COUNT_MASK)) |                                                    \
+		((indirect_arg_count << ALTERA_RECONFIG_INDIRECT_ARG_OFFSET) &                     \
+		 (ALTERA_RECONFIG_INDIRECT_COUNT_MASK)) |                                          \
+		((response_arg_count << ALTERA_RECONFIG_INDIRECT_RESPONSE_OFFSET) &                \
+		 (ALTERA_RECONFIG_RESPONSE_COUNT_MASK))
 
 union mailbox_response_header {
 	/* Header of the config status response */
@@ -154,7 +156,7 @@ struct fm_lock_data {
 
 struct fm_private_data {
 	uint32_t reconfig_data_send_done;
-	/* 1 if malloc'd by send_reconfig_data(); callback must free after sem_give */
+	/* 1 if malloc'd by altera_send_reconfig_data(); callback must free after sem_give */
 	uint32_t heap_allocated;
 	struct fm_lock_data *private_data_lock;
 	struct fpga_config_status config_status;
