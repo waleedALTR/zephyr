@@ -159,6 +159,18 @@ static inline int fpga_reset(const struct device *dev)
 /**
  * @brief Load the bitstream and program the FPGA
  *
+ * With CONFIG_FPGA_LOAD_STREAM, which is available with the drivers that
+ * select CONFIG_FPGA_HAS_LOAD_STREAM, the bitstream can also be passed as a
+ * stream of chunks, in consecutive calls from one thread: each call with
+ * exactly CONFIG_FPGA_LOAD_STREAM_BLOCK_SIZE bytes starts or continues the
+ * bitstream, and a call with fewer bytes, which can be zero, ends it and
+ * returns the result of the configuration. The driver takes the data before
+ * it returns, so the buffer can be reused. A call that fails also ends the
+ * bitstream.
+ *
+ * The driver gives the alignment it needs for the buffer in
+ * CONFIG_FPGA_LOAD_BUFFER_ALIGNMENT.
+ *
  * @param dev FPGA device structure.
  * @param image_ptr Pointer to bitstream.
  * @param img_size Bitstream size in bytes.

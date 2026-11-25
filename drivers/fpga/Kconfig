@@ -26,6 +26,34 @@ config FPGA_SHELL
 	help
 	  Enable FPGA Shell support.
 
+config FPGA_HAS_LOAD_STREAM
+	bool
+	help
+	  Selected by drivers whose fpga_load() can also take a bitstream as
+	  a stream.
+
+config FPGA_LOAD_STREAM
+	bool "Bitstream as a stream"
+	depends on FPGA_HAS_LOAD_STREAM
+	help
+	  Let fpga_load() also take a bitstream as a stream of blocks of
+	  FPGA_LOAD_STREAM_BLOCK_SIZE bytes, so that it does not have to be held in
+	  memory as a whole. Without this option fpga_load() takes whole
+	  bitstreams only and the driver needs no memory for the stream.
+
+config FPGA_LOAD_STREAM_BLOCK_SIZE
+	int "Bitstream stream block size"
+	default 65536
+	range 4096 16777216
+	depends on FPGA_LOAD_STREAM
+	help
+	  Size in bytes of the blocks a bitstream is streamed in, so that
+	  it does not have to be held in memory as a whole. A fpga_load()
+	  call with exactly this many bytes starts or continues a bitstream
+	  and is followed by further calls; a call with fewer bytes, which
+	  can be zero, ends it. A single call with any other size is a whole
+	  bitstream. Must be a multiple of 4.
+
 # zephyr-keep-sorted-start
 source "drivers/fpga/Kconfig.altera_agilex_bridge"
 source "drivers/fpga/Kconfig.eos_s3"
@@ -36,5 +64,14 @@ source "drivers/fpga/Kconfig.slg471x5"
 source "drivers/fpga/Kconfig.slg47910"
 source "drivers/fpga/Kconfig.zynqmp"
 # zephyr-keep-sorted-stop
+
+# The drivers above set their default with configdefault
+config FPGA_LOAD_BUFFER_ALIGNMENT
+	int
+	default 4
+	help
+	  Alignment in bytes the driver needs for a buffer passed to
+	  fpga_load(), for example the cache line when the device reads the
+	  buffer itself.
 
 endif # FPGA
