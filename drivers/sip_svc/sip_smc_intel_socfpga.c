@@ -259,6 +259,9 @@ static DEVICE_API(svc, api) = {
 BUILD_ASSERT((DT_PROP(DT_SIP_SMC, zephyr_num_clients) != 0), "num-clients should not be zero");
 BUILD_ASSERT((CONFIG_ARM_SIP_SVC_EL3_MAX_ALLOWED_TRANSACTIONS > 0),
 	     "CONFIG_ARM_SIP_SVC_EL3_MAX_ALLOWED_TRANSACTIONS should be greater than 0");
+/* TF-A never returns async responses for job ID 15, used by its sync commands */
+BUILD_ASSERT((CONFIG_ARM_SIP_SVC_SUBSYS_MAX_TRANSACTION_ID_COUNT <= 15),
+	     "transaction index must not reach TF-A mailbox job ID 15");
 
 #if DT_HAS_COMPAT_STATUS_OKAY(DT_DRV_COMPAT)
 

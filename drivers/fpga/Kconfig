@@ -28,7 +28,8 @@ config FPGA_LOAD_CHUNKED
 
 config FPGA_LOAD_CHUNK_SIZE
 	int "Bitstream chunk size"
-	default 65536
+	default 2097152 if ALTERA_AGILEX_BRIDGE_FPGA
+	default 4096
 	range 4096 16777216
 	depends on FPGA_LOAD_CHUNKED
 	help

@@ -156,8 +156,6 @@ struct fm_lock_data {
 
 struct fm_private_data {
 	uint32_t reconfig_data_send_done;
-	/* 1 if malloc'd by altera_send_reconfig_data(); callback must free after sem_give */
-	uint32_t heap_allocated;
 	struct fm_lock_data *private_data_lock;
 	struct fpga_config_status config_status;
 };
@@ -177,7 +175,7 @@ enum smc_cmd_code {
 	FPGA_RECONFIG_DATA = 0x08,
 	/* SMC COMMAND ID to check Reconfig status to SDM via mailbox */
 	FPGA_RECONFIG_STATUS = 0x09,
-	/* Agilex5: deassert FPGA config-complete / trigger isolation (ATF 0x45) */
+	/* Deassert FPGA config-complete / trigger isolation (ATF 0x45) */
 	/* Isolation via ATF FPGA_CONFIG_START; not sent from Zephyr. */
 	FPGA_CONFIG_COMP = 0x45,
 };

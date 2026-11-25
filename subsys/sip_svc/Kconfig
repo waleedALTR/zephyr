@@ -50,6 +50,7 @@ config ARM_SIP_SVC_SUBSYS_MAX_CLIENT_COUNT
 
 config ARM_SIP_SVC_SUBSYS_MAX_TRANSACTION_ID_COUNT
 	int
+	default 15 if ARM_SIP_SVC_HAS_INTEL_SDM_MAILBOX_FIFO
 	default 16
 	help
 	  Maximum number of transaction_id per client.

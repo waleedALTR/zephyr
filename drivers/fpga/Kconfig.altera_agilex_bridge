@@ -7,6 +7,7 @@ config ALTERA_AGILEX_BRIDGE_FPGA
 	bool "Altera/Intel SoCFPGA Agilex FPGA device"
 	depends on ARM_SIP_SVC_SUBSYS
 	select DEVICE_DEINIT_SUPPORT
+	select FPGA_LOAD_CHUNKED
 	help
 	  Zephyr FPGA driver (fpga.h) for Agilex SoC FPGA control (fpga0).
 	  on/off: HPS↔FPGA bridge isolation. load/get_status: full fabric
@@ -21,5 +22,14 @@ config FPGA_ALTERA_PROGRAM_THREAD_STACK_SIZE
 	default 4096
 	help
 	  Stack size of the worker thread that runs full FPGA reconfiguration.
+
+config FPGA_ALTERA_SDM_DRAM_BASE
+	hex "DRAM base address seen by the SDM"
+	default 0x80000000 if SOC_AGILEX5
+	default 0x0
+	help
+	  Physical address that the SDM sees as address 0 when it reads the
+	  bitstream from DRAM. RECONFIG_DATA carries the bitstream address as
+	  a 32-bit offset from this base.
 
 endif # ALTERA_AGILEX_BRIDGE_FPGA

@@ -25,14 +25,9 @@
 #error "Altera FPGA config path requires DT nodelabel fpga0 (altr,socfpga-agilex-fpga)"
 #endif
 
-#if defined(CONFIG_SOC_AGILEX5)
 #include <zephyr/drivers/sip_svc/sip_svc_agilex_mbox_ddr.h>
-#endif
 
 LOG_MODULE_REGISTER(fpga_altera_config, CONFIG_FPGA_LOG_LEVEL);
-
-/* Set in STATUS callback on successful full reconfig; bridges re-enabled at EXIT. */
-static bool fm_reconfig_succeeded;
 
 #define ALTERA_MB_CMD_ADDR_MEM_SIZE 100
 #define ALTERA_MB_RESPONSE_MEM_SIZE 100
@@ -43,18 +38,26 @@ static bool fm_reconfig_succeeded;
 		? (CONFIG_ARM_SIP_SVC_SUBSYS_THREAD_PRIORITY + 1)                                  \
 		: CONFIG_ARM_SIP_SVC_SUBSYS_THREAD_PRIORITY
 
-K_KERNEL_STACK_DEFINE(reconfig_thread_stack_area,
-		      CONFIG_FPGA_ALTERA_PROGRAM_THREAD_STACK_SIZE);
-
-static uint32_t mb_client_token;
-static uint32_t curr_stage;
-static uint32_t fpga_reconfig_dma_count;
-static uint32_t fpga_reconfig_dma_block_size;
-static struct sip_svc_controller *mb_smc_dev;
-static struct k_mutex config_state;
-static struct k_thread config_thread_data;
-
 #define ALTERA_SYNC_SMC_TIMEOUT_MS 5000
+
+/* SDM RECONFIG_DATA addresses are offsets from the start of DRAM */
+#define ALTERA_DRAM_BASE      ((uintptr_t)CONFIG_FPGA_ALTERA_SDM_DRAM_BASE)
+/* The SDM fails RECONFIG_DATA that is not 16-byte aligned */
+#define ALTERA_SDM_DATA_ALIGN 16U
+/* Buffers the SDM reads are cleaned from the cache by line before each command */
+#define ALTERA_DATA_ALIGN     ((uint32_t)CONFIG_DCACHE_LINE_SIZE)
+BUILD_ASSERT(CONFIG_DCACHE_LINE_SIZE >= ALTERA_SDM_DATA_ALIGN,
+	     "d-cache line size must be set and at least 16");
+/* Match ATF WRITE window (FPGA_CONFIG_BUFFER_SIZE = 4). */
+#define ALTERA_DATA_SLOTS        4
+/*
+ * Bitstream sections after the first start on a 4 KiB boundary with this
+ * word, and carry their name ("IO", "CORE") in the fourth word.
+ */
+#define ALTERA_SECTION_MAGIC     0x97566593U
+#define ALTERA_SECTION_ALIGN     0x1000U
+#define ALTERA_SECTION_NAME_WORD 3U
+#define ALTERA_SECTION_NAME_CORE 0x45524f43U
 
 struct mgr_sync_smc_result {
 	struct k_sem done;
@@ -64,6 +67,62 @@ struct mgr_sync_smc_result {
 	uint64_t a3;
 };
 
+/*
+ * Credit-pipelined RECONFIG_DATA: fill the SDM credit window (dma_count,
+ * capped at ALTERA_DATA_SLOTS), wait only when inflight == credits. The SDM
+ * reads each chunk from DRAM, and returns the credit once it has consumed it.
+ */
+struct altera_data_pipe {
+	uint32_t credits;
+	uint32_t inflight;
+	uint32_t slot;
+	uint32_t chunks;
+	bool last_submitted;
+};
+
+K_KERNEL_STACK_DEFINE(reconfig_thread_stack_area,
+		      CONFIG_FPGA_ALTERA_PROGRAM_THREAD_STACK_SIZE);
+
+/* Set in STATUS callback on successful full reconfig; bridges re-enabled at EXIT. */
+static bool fm_reconfig_succeeded;
+static uint32_t mb_client_token;
+static uint32_t curr_stage;
+static uint32_t fpga_reconfig_dma_count;
+static uint32_t fpga_reconfig_dma_block_size;
+static struct sip_svc_controller *mb_smc_dev;
+static struct k_mutex config_state;
+static struct k_thread config_thread_data;
+
+/*
+ * TF-A is_address_in_ddr_range() may require mailbox buffers above BL31, so
+ * they are placed in the mbox_ddr region when the devicetree defines one.
+ */
+static SOCFPGA_MBOX_DDR uint32_t mbox_cmd_buf[ALTERA_MB_CMD_WORDS]
+	__aligned(CONFIG_DCACHE_LINE_SIZE);
+static SOCFPGA_MBOX_DDR uint32_t mbox_resp_buf[ALTERA_MB_RESP_WORDS]
+	__aligned(CONFIG_DCACHE_LINE_SIZE);
+static SOCFPGA_MBOX_DDR uint32_t mbox_cancel_cmd __aligned(4);
+static SOCFPGA_MBOX_DDR uint32_t mbox_data_cmd[ALTERA_DATA_SLOTS][ALTERA_MB_CMD_WORDS]
+	__aligned(CONFIG_DCACHE_LINE_SIZE);
+static SOCFPGA_MBOX_DDR uint32_t mbox_data_resp[ALTERA_DATA_SLOTS][ALTERA_MB_RESP_WORDS]
+	__aligned(CONFIG_DCACHE_LINE_SIZE);
+
+static struct fm_private_data altera_data_priv[ALTERA_DATA_SLOTS];
+static uint8_t altera_data_slot_used[ALTERA_DATA_SLOTS];
+/* Must outlive sip_svc callbacks for inflight DATA chunks. */
+static struct fm_lock_data altera_data_sync_lock;
+static struct altera_data_pipe altera_pipe;
+
+/* Mailbox state of the sequence in progress, serialized by config_state */
+static struct fm_lock_data seq_lock;
+static struct fm_private_data seq_priv;
+
+/*
+ * Chunked load: the SDM reads RECONFIG_DATA from DRAM after the command is
+ * sent, so each chunk is sent from the caller's buffer and fpga_load() returns
+ * only once the SDM has consumed all of it.
+ */
+static bool altera_stream_active;
 static void altera_sync_smc_cb(uint32_t c_token, struct sip_svc_response *response)
 {
 	struct mgr_sync_smc_result *r;
@@ -80,28 +139,6 @@ static void altera_sync_smc_cb(uint32_t c_token, struct sip_svc_response *respon
 	k_sem_give(&r->done);
 }
 
-#if defined(CONFIG_SOC_AGILEX5)
-/* Match ATF: SDM RECONFIG_DATA addresses are phys - DRAM_BASE. */
-#define ALTERA_AGX5_DRAM_BASE 0x80000000ULL
-/*
- * TF-A is_address_in_ddr_range() requires mailbox buffers >= BL31_LIMIT
- * (0x82000000). k_malloc lands in Zephyr SRAM (~0x801xxxxx) and ATF rejects
- * with "data buffer not in the DDR range" — RECONFIG then returns empty/zero
- * DMA count/size.
- */
-static SOCFPGA_MBOX_DDR uint32_t mbox_cmd_buf[ALTERA_MB_CMD_WORDS] __aligned(64);
-static SOCFPGA_MBOX_DDR uint32_t mbox_resp_buf[ALTERA_MB_RESP_WORDS] __aligned(64);
-/* Match ATF WRITE window (FPGA_CONFIG_BUFFER_SIZE = 4). */
-#define ALTERA_AGX5_DATA_SLOTS 4
-static SOCFPGA_MBOX_DDR uint32_t mbox_data_cmd[ALTERA_AGX5_DATA_SLOTS][ALTERA_MB_CMD_WORDS]
-	__aligned(64);
-static SOCFPGA_MBOX_DDR uint32_t mbox_data_resp[ALTERA_AGX5_DATA_SLOTS][ALTERA_MB_RESP_WORDS]
-	__aligned(64);
-static struct fm_private_data agx5_data_priv[ALTERA_AGX5_DATA_SLOTS];
-static uint8_t agx5_data_slot_used[ALTERA_AGX5_DATA_SLOTS];
-/* Must outlive sip_svc callbacks for inflight DATA chunks. */
-static struct fm_lock_data agx5_data_sync_lock;
-
 /*
  * Program SDM BE remapper via INTEL_SIP_SMC_FPGA_CONFIG_START (same as U-Boot).
  * Stock BL31 remapper_init() writes AR/AW=DRAM_BASE here; SDM_REMAPPER_CONFIG
@@ -109,7 +146,7 @@ static struct fm_lock_data agx5_data_sync_lock;
  * after this (START's RECONFIG session is cancelled below).
  * a1=1 matches U-Boot intel_sdm_mb_load().
  */
-static int agx5_fpga_config_start(void)
+static int altera_fpga_config_start(void)
 {
 	struct sip_svc_request request = {0};
 	struct mgr_sync_smc_result res;
@@ -144,8 +181,6 @@ static int agx5_fpga_config_start(void)
 	LOG_DBG("FPGA_CONFIG_START ok a0=0x%llx", res.a0);
 	return 0;
 }
-static SOCFPGA_MBOX_DDR uint32_t mbox_cancel_cmd __aligned(4);
-#endif /* CONFIG_SOC_AGILEX5 */
 
 /**
  * @brief Open session the SiP svc client
@@ -220,18 +255,8 @@ static int32_t altera_svc_client_close(void)
 		return 0;
 	}
 
-#if defined(CONFIG_SOC_AGILEX5)
 	mbox_cancel_cmd = MAILBOX_CANCEL_COMMAND;
 	cmd_addr = &mbox_cancel_cmd;
-#else
-	cmd_addr = k_malloc(cmd_size);
-
-	if (!cmd_addr) {
-		return -ENOMEM;
-	}
-
-	*cmd_addr = MAILBOX_CANCEL_COMMAND;
-#endif
 
 	request.header = SIP_SVC_PROTO_HEADER(SIP_SVC_PROTO_CMD_ASYNC, 0);
 	request.a0 = SMC_FUNC_ID_MAILBOX_SEND_COMMAND;
@@ -248,9 +273,6 @@ static int32_t altera_svc_client_close(void)
 
 	err = sip_svc_close(mb_smc_dev, mb_client_token, &request);
 	if (err) {
-#if !defined(CONFIG_SOC_AGILEX5)
-		k_free(cmd_addr);
-#endif
 		LOG_ERR("Mailbox client close fail (%d)", err);
 	}
 
@@ -345,18 +367,16 @@ static void altera_cmd_send_callback(uint32_t c_token, struct sip_svc_response *
 		if (private_data && private_data->private_data_lock) {
 			private_data->private_data_lock->response_status = true;
 			k_sem_give(&private_data->private_data_lock->reconfig_data_sem);
-#if defined(CONFIG_SOC_AGILEX5)
 			if (private_data->reconfig_data_send_done) {
 				k_sem_give(&private_data->private_data_lock
 						    ->reconfig_data_send_done_sem);
 			}
-			for (i = 0; i < ALTERA_AGX5_DATA_SLOTS; i++) {
-				if (&agx5_data_priv[i] == private_data) {
-					agx5_data_slot_used[i] = 0;
+			for (i = 0; i < ALTERA_DATA_SLOTS; i++) {
+				if (&altera_data_priv[i] == private_data) {
+					altera_data_slot_used[i] = 0;
 					break;
 				}
 			}
-#endif
 		}
 		return;
 	}
@@ -458,14 +478,12 @@ static void altera_cmd_send_callback(uint32_t c_token, struct sip_svc_response *
 		if (private_data->reconfig_data_send_done == true) {
 			k_sem_give(&(private_data->private_data_lock->reconfig_data_send_done_sem));
 		}
-#if defined(CONFIG_SOC_AGILEX5)
-		for (i = 0; i < ALTERA_AGX5_DATA_SLOTS; i++) {
-			if (&agx5_data_priv[i] == private_data) {
-				agx5_data_slot_used[i] = 0;
+		for (i = 0; i < ALTERA_DATA_SLOTS; i++) {
+			if (&altera_data_priv[i] == private_data) {
+				altera_data_slot_used[i] = 0;
 				break;
 			}
 		}
-#endif
 		break;
 
 	case FPGA_RECONFIG_CHECK_STATUS:
@@ -530,50 +548,14 @@ static void altera_cmd_send_callback(uint32_t c_token, struct sip_svc_response *
 		break;
 	}
 
-	/* Client only responsible to free the response data memory space,
-	 * the command data memory space had been freed by sip_svc service.
-	 * Agilex5 MBOX_DDR buffers are static and must not be freed.
-	 */
-	if (response->resp_data_addr) {
-#if !defined(CONFIG_SOC_AGILEX5)
-		LOG_DBG("\tFree response memory %p\n", (char *)response->resp_data_addr);
-		k_free((char *)response->resp_data_addr);
-#endif
-	}
-
 	if (private_data && private_data->private_data_lock) {
 		k_sem_give(&(private_data->private_data_lock->reconfig_data_sem));
 	}
-	/* Heap priv_data (DATA chunks) is freed by altera_send_reconfig_data after wait */
 }
 
-/**
- * @brief Send the reconfig data to SDM
- *
- * @param[in] buf Bitstream data chunk
- * @param[in] size Size of the buf data
- *
- * @return 0 on success or negative value on fail
- */
-#if defined(CONFIG_SOC_AGILEX5)
-/*
- * Credit-pipelined RECONFIG_DATA: fill the SDM credit window (dma_count,
- * capped at ALTERA_AGX5_DATA_SLOTS), wait only when inflight == credits. The SDM
- * reads each chunk from DRAM, and returns the credit once it has consumed it.
- */
-struct agx5_data_pipe {
-	uint32_t credits;
-	uint32_t inflight;
-	uint32_t slot;
-	uint32_t chunks;
-	bool last_submitted;
-};
-
-static struct agx5_data_pipe agx5_pipe;
-
-static int32_t agx5_data_pipe_init(void)
+static int32_t altera_data_pipe_init(void)
 {
-	struct fm_lock_data *sync_lock = &agx5_data_sync_lock;
+	struct fm_lock_data *sync_lock = &altera_data_sync_lock;
 
 	if (fpga_reconfig_dma_count == 0 || fpga_reconfig_dma_block_size == 0) {
 		LOG_ERR("Cannot send RECONFIG_DATA: DMA count=%u block=%u",
@@ -581,39 +563,39 @@ static int32_t agx5_data_pipe_init(void)
 		return -EINVAL;
 	}
 
-	memset(&agx5_pipe, 0, sizeof(agx5_pipe));
-	agx5_pipe.credits = MIN(fpga_reconfig_dma_count, ALTERA_AGX5_DATA_SLOTS);
+	memset(&altera_pipe, 0, sizeof(altera_pipe));
+	altera_pipe.credits = MIN(fpga_reconfig_dma_count, ALTERA_DATA_SLOTS);
 
 	memset(sync_lock, 0, sizeof(*sync_lock));
-	memset(agx5_data_slot_used, 0, sizeof(agx5_data_slot_used));
-	k_sem_init(&sync_lock->reconfig_data_sem, 0, agx5_pipe.credits);
+	memset(altera_data_slot_used, 0, sizeof(altera_data_slot_used));
+	k_sem_init(&sync_lock->reconfig_data_sem, 0, altera_pipe.credits);
 	k_sem_init(&sync_lock->reconfig_data_send_done_sem, 0, 1);
 
 	return 0;
 }
 
 /* Wait for a free credit and return its mailbox slot, or a negative errno */
-static int32_t agx5_data_slot_get(void)
+static int32_t altera_data_slot_get(void)
 {
-	struct fm_lock_data *sync_lock = &agx5_data_sync_lock;
+	struct fm_lock_data *sync_lock = &altera_data_sync_lock;
 
 	while (!sync_lock->response_status) {
-		if (agx5_pipe.inflight < agx5_pipe.credits) {
-			for (uint32_t s = 0; s < agx5_pipe.credits; s++) {
-				agx5_pipe.slot = (agx5_pipe.slot + 1U) % agx5_pipe.credits;
-				if (agx5_data_slot_used[agx5_pipe.slot] == 0U) {
-					return (int32_t)agx5_pipe.slot;
+		if (altera_pipe.inflight < altera_pipe.credits) {
+			for (uint32_t s = 0; s < altera_pipe.credits; s++) {
+				altera_pipe.slot = (altera_pipe.slot + 1U) % altera_pipe.credits;
+				if (altera_data_slot_used[altera_pipe.slot] == 0U) {
+					return (int32_t)altera_pipe.slot;
 				}
 			}
 		}
 
 		if (k_sem_take(&sync_lock->reconfig_data_sem,
 			       K_MSEC(ALTERA_RECONFIG_DATA_CHUNK_TIMEOUT_MS)) != 0) {
-			LOG_ERR("RECONFIG_DATA wait timeout (inflight=%u)", agx5_pipe.inflight);
+			LOG_ERR("RECONFIG_DATA wait timeout (inflight=%u)", altera_pipe.inflight);
 			return -ETIMEDOUT;
 		}
-		if (agx5_pipe.inflight > 0U) {
-			agx5_pipe.inflight--;
+		if (altera_pipe.inflight > 0U) {
+			altera_pipe.inflight--;
 		}
 	}
 
@@ -621,19 +603,19 @@ static int32_t agx5_data_slot_get(void)
 }
 
 /* Send one RECONFIG_DATA command for len bytes at sdm_addr (offset from DRAM_BASE) */
-static int32_t agx5_data_submit(uint32_t slot, uint32_t sdm_addr, uint32_t len, bool last)
+static int32_t altera_data_submit(uint32_t slot, uint32_t sdm_addr, uint32_t len, bool last)
 {
 	struct sip_svc_request request;
 	uint32_t *cmd = mbox_data_cmd[slot];
 	uint32_t *resp = mbox_data_resp[slot];
-	struct fm_private_data *priv = &agx5_data_priv[slot];
+	struct fm_private_data *priv = &altera_data_priv[slot];
 	int32_t tid;
 
-	agx5_data_slot_used[slot] = 1U;
+	altera_data_slot_used[slot] = 1U;
 	memset(cmd, 0, ALTERA_MB_CMD_WORDS * sizeof(uint32_t));
 	memset(resp, 0, ALTERA_MB_RESP_WORDS * sizeof(uint32_t));
 	memset(priv, 0, sizeof(*priv));
-	priv->private_data_lock = &agx5_data_sync_lock;
+	priv->private_data_lock = &altera_data_sync_lock;
 	priv->reconfig_data_send_done = last ? 1U : 0U;
 
 	cmd[0] = ALTERA_MBOX_REQUEST_HEADER(FPGA_RECONFIG_DATA,
@@ -656,41 +638,41 @@ static int32_t agx5_data_submit(uint32_t slot, uint32_t sdm_addr, uint32_t len, 
 	request.resp_data_size = ALTERA_MB_RESPONSE_MEM_SIZE;
 	request.priv_data = priv;
 
-	LOG_DBG("RECONFIG_DATA submit #%u slot=%u sdm=0x%x len=%u inflight=%u",
-		agx5_pipe.chunks, slot, sdm_addr, len, agx5_pipe.inflight + 1U);
+	LOG_DBG("RECONFIG_DATA submit #%u slot=%u sdm=0x%x len=%u inflight=%u", altera_pipe.chunks,
+		slot, sdm_addr, len, altera_pipe.inflight + 1U);
 
 	tid = sip_svc_send(mb_smc_dev, mb_client_token, &request, altera_cmd_send_callback);
 	if (tid == SIP_SVC_ID_INVALID) {
-		agx5_data_slot_used[slot] = 0U;
+		altera_data_slot_used[slot] = 0U;
 		LOG_ERR("RECONFIG_DATA submit failed");
 		return -EBUSY;
 	}
 
-	agx5_pipe.inflight++;
-	agx5_pipe.chunks++;
+	altera_pipe.inflight++;
+	altera_pipe.chunks++;
 	if (last) {
-		agx5_pipe.last_submitted = true;
+		altera_pipe.last_submitted = true;
 	}
 
 	return 0;
 }
 
 /* Wait for all submitted chunks, then for the reply to the last one */
-static int32_t agx5_data_drain(void)
+static int32_t altera_data_drain(void)
 {
-	struct fm_lock_data *sync_lock = &agx5_data_sync_lock;
+	struct fm_lock_data *sync_lock = &altera_data_sync_lock;
 	int32_t err = 0;
 
-	while (agx5_pipe.inflight > 0U) {
+	while (altera_pipe.inflight > 0U) {
 		if (k_sem_take(&sync_lock->reconfig_data_sem,
 			       K_MSEC(ALTERA_RECONFIG_DATA_CHUNK_TIMEOUT_MS)) != 0) {
-			LOG_ERR("RECONFIG_DATA drain timeout (inflight=%u)", agx5_pipe.inflight);
+			LOG_ERR("RECONFIG_DATA drain timeout (inflight=%u)", altera_pipe.inflight);
 			return -ETIMEDOUT;
 		}
-		agx5_pipe.inflight--;
+		altera_pipe.inflight--;
 	}
 
-	if (agx5_pipe.last_submitted && !sync_lock->response_status) {
+	if (altera_pipe.last_submitted && !sync_lock->response_status) {
 		if (k_sem_take(&sync_lock->reconfig_data_send_done_sem,
 			       K_MSEC(ALTERA_RECONFIG_DATA_CHUNK_TIMEOUT_MS)) != 0) {
 			LOG_ERR("RECONFIG_DATA last-chunk done timeout");
@@ -705,6 +687,14 @@ static int32_t agx5_data_drain(void)
 	return err;
 }
 
+/**
+ * @brief Send the reconfig data to SDM
+ *
+ * @param[in] buf Bitstream data chunk
+ * @param[in] size Size of the buf data
+ *
+ * @return 0 on success or negative value on fail
+ */
 static int32_t altera_send_reconfig_data(char *buf, size_t size)
 {
 	uintptr_t phys_base = POINTER_TO_UINT(buf);
@@ -713,13 +703,13 @@ static int32_t altera_send_reconfig_data(char *buf, size_t size)
 	int32_t slot;
 	int32_t err;
 
-	if (phys_base < ALTERA_AGX5_DRAM_BASE) {
+	if (phys_base < ALTERA_DRAM_BASE) {
 		LOG_ERR("Bitstream addr 0x%lx below DRAM_BASE", (unsigned long)phys_base);
 		return -EINVAL;
 	}
-	sdm_base = phys_base - (uintptr_t)ALTERA_AGX5_DRAM_BASE;
+	sdm_base = phys_base - (uintptr_t)ALTERA_DRAM_BASE;
 
-	err = agx5_data_pipe_init();
+	err = altera_data_pipe_init();
 	if (err != 0) {
 		return err;
 	}
@@ -727,20 +717,20 @@ static int32_t altera_send_reconfig_data(char *buf, size_t size)
 	sys_cache_data_flush_range(buf, size);
 
 	LOG_DBG("RECONFIG_DATA: phys 0x%lx sdm 0x%lx (%zu bytes) credits=%u block=%u",
-		(unsigned long)phys_base, (unsigned long)sdm_base, size, agx5_pipe.credits,
+		(unsigned long)phys_base, (unsigned long)sdm_base, size, altera_pipe.credits,
 		fpga_reconfig_dma_block_size);
 
 	while (sent < size) {
 		uint32_t chunk = MIN(size - sent, fpga_reconfig_dma_block_size);
 
-		slot = agx5_data_slot_get();
+		slot = altera_data_slot_get();
 		if (slot < 0) {
 			err = slot;
 			break;
 		}
 
-		err = agx5_data_submit(slot, (uint32_t)(sdm_base + sent), chunk,
-				       (sent + chunk) == size);
+		err = altera_data_submit(slot, (uint32_t)(sdm_base + sent), chunk,
+					 (sent + chunk) == size);
 		if (err != 0) {
 			break;
 		}
@@ -749,151 +739,17 @@ static int32_t altera_send_reconfig_data(char *buf, size_t size)
 
 	/* Wait for chunks in flight also on error: their slots are reused next time */
 	if (err == 0) {
-		err = agx5_data_drain();
+		err = altera_data_drain();
 	} else {
-		(void)agx5_data_drain();
+		(void)altera_data_drain();
 	}
 
 	if (err == 0) {
-		LOG_DBG("RECONFIG_DATA done (%u submits, %u bytes)", agx5_pipe.chunks, sent);
+		LOG_DBG("RECONFIG_DATA done (%u submits, %u bytes)", altera_pipe.chunks, sent);
 	}
 
 	return err;
 }
-#else /* !CONFIG_SOC_AGILEX5 */
-static int32_t altera_send_reconfig_data(char *buf, size_t size)
-{
-	uint32_t *cmd_addr_buffer;
-	uint32_t *resp_addr;
-	uint32_t svc_buf_idx = 0;
-	uint32_t buf_idx = 0;
-	int32_t trans_id = 0;
-	int32_t err = 0;
-	uint32_t rbf_data_total = size;
-	uint32_t rbf_data_rem = rbf_data_total;
-	uint32_t rbf_data_sent = 0;
-	struct fm_private_data *private_data = NULL;
-	struct fm_lock_data sync_lock;
-	struct sip_svc_request *request_buffer;
-	bool last_chunk = false;
-	uintptr_t sdm_base = POINTER_TO_UINT(buf);
-
-	if (fpga_reconfig_dma_count == 0 || fpga_reconfig_dma_block_size == 0) {
-		LOG_ERR("Cannot send RECONFIG_DATA: DMA count=%u block=%u",
-			fpga_reconfig_dma_count, fpga_reconfig_dma_block_size);
-		return -EINVAL;
-	}
-
-	memset(&sync_lock, 0, sizeof(sync_lock));
-	k_sem_init(&sync_lock.reconfig_data_sem, 3, 3);
-	k_sem_init(&sync_lock.reconfig_data_send_done_sem, 0, 1);
-
-	LOG_DBG("RECONFIG_DATA async start: %u bytes, DMA count %u, block %u",
-		(uint32_t)size, fpga_reconfig_dma_count, fpga_reconfig_dma_block_size);
-
-	request_buffer = (struct sip_svc_request *)k_malloc(fpga_reconfig_dma_count *
-							    sizeof(struct sip_svc_request));
-	if (!request_buffer) {
-		return -ENOMEM;
-	}
-
-	while (rbf_data_rem > 0 && (!sync_lock.response_status)) {
-		private_data = (struct fm_private_data *)k_malloc(sizeof(struct fm_private_data));
-		if (!private_data) {
-			k_free(request_buffer);
-			return -ENOMEM;
-		}
-		memset(private_data, 0, sizeof(*private_data));
-		private_data->private_data_lock = &sync_lock;
-		private_data->heap_allocated = 1;
-
-		cmd_addr_buffer = (uint32_t *)k_malloc(ALTERA_MB_CMD_ADDR_MEM_SIZE);
-		if (!cmd_addr_buffer) {
-			k_free(request_buffer);
-			k_free(private_data);
-			return -ENOMEM;
-		}
-		resp_addr = (uint32_t *)k_malloc(ALTERA_MB_RESPONSE_MEM_SIZE);
-		if (!resp_addr) {
-			k_free(request_buffer);
-			k_free(private_data);
-			k_free(cmd_addr_buffer);
-			return -ENOMEM;
-		}
-
-		request_buffer[svc_buf_idx].header =
-			SIP_SVC_PROTO_HEADER(SIP_SVC_PROTO_CMD_ASYNC, 0);
-		request_buffer[svc_buf_idx].a0 = SMC_FUNC_ID_MAILBOX_SEND_COMMAND;
-		request_buffer[svc_buf_idx].a1 = 0;
-		request_buffer[svc_buf_idx].a2 = (uint64_t)cmd_addr_buffer;
-		request_buffer[svc_buf_idx].a3 = (uint64_t)ALTERA_RECONFIG_DATA_MB_CMD_SIZE;
-		request_buffer[svc_buf_idx].resp_data_addr = (uint64_t)resp_addr;
-		request_buffer[svc_buf_idx].resp_data_size = ALTERA_MB_RESPONSE_MEM_SIZE;
-		request_buffer[svc_buf_idx].priv_data = (void *)private_data;
-
-		cmd_addr_buffer[buf_idx++] = ALTERA_MBOX_REQUEST_HEADER(
-			FPGA_RECONFIG_DATA, ALTERA_RECONFIG_DATA_MB_CMD_INDIRECT_MODE,
-			ALTERA_RECONFIG_DATA_MB_CMD_LENGTH);
-		cmd_addr_buffer[buf_idx++] = ALTERA_MBOX_RECONFIG_REQUEST_DATA_FORMAT(
-			ALTERA_RECONFIG_DATA_MB_CMD_DIRECT_COUNT,
-			ALTERA_RECONFIG_DATA_MB_CMD_INDIRECT_ARG,
-			ALTERA_RECONFIG_DATA_MB_CMD_INDIRECT_RESPONSE);
-		cmd_addr_buffer[buf_idx++] = (uint32_t)(sdm_base + rbf_data_sent);
-
-		if (rbf_data_rem < fpga_reconfig_dma_block_size) {
-			cmd_addr_buffer[buf_idx++] = rbf_data_rem;
-			private_data->reconfig_data_send_done = 1;
-			last_chunk = true;
-		} else {
-			cmd_addr_buffer[buf_idx++] = fpga_reconfig_dma_block_size;
-		}
-
-		trans_id = sip_svc_send(mb_smc_dev, mb_client_token, &request_buffer[svc_buf_idx],
-					altera_cmd_send_callback);
-		if (trans_id == SIP_SVC_ID_INVALID) {
-			k_free(cmd_addr_buffer);
-			k_free(resp_addr);
-			k_free(private_data);
-			err = -EBUSY;
-			break;
-		}
-
-		if (k_sem_take(&sync_lock.reconfig_data_sem,
-			       K_MSEC(ALTERA_RECONFIG_DATA_CHUNK_TIMEOUT_MS)) != 0) {
-			LOG_ERR("RECONFIG_DATA async chunk timeout");
-			err = -ETIMEDOUT;
-			break;
-		}
-		k_free(private_data);
-		private_data = NULL;
-
-		if (rbf_data_rem < fpga_reconfig_dma_block_size) {
-			rbf_data_sent += rbf_data_rem;
-		} else {
-			rbf_data_sent += fpga_reconfig_dma_block_size;
-		}
-		rbf_data_rem = rbf_data_total - rbf_data_sent;
-		svc_buf_idx = (svc_buf_idx + 1) % fpga_reconfig_dma_count;
-		buf_idx = 0;
-		err = 0;
-	}
-
-	k_free(request_buffer);
-	if (err) {
-		return err;
-	}
-	if ((rbf_data_rem == 0) && last_chunk) {
-		if (k_sem_take(&sync_lock.reconfig_data_send_done_sem,
-			       K_MSEC(ALTERA_RECONFIG_DATA_CHUNK_TIMEOUT_MS)) != 0) {
-			return -ETIMEDOUT;
-		}
-	}
-	if (sync_lock.response_status) {
-		return -EINVAL;
-	}
-	return err;
-}
-#endif /* CONFIG_SOC_AGILEX5 */
 
 /**
  * @brief Send the data to sip_svc service layer
@@ -918,23 +774,10 @@ static int32_t altera_smc_send(uint32_t cmd_type, uint64_t function_identifier, 
 		return 0;
 	}
 	if (cmd_type == SIP_SVC_PROTO_CMD_ASYNC) {
-#if defined(CONFIG_SOC_AGILEX5)
 		cmd_addr = mbox_cmd_buf;
 		resp_addr = mbox_resp_buf;
 		memset(mbox_cmd_buf, 0, sizeof(mbox_cmd_buf));
 		memset(mbox_resp_buf, 0, sizeof(mbox_resp_buf));
-#else
-		cmd_addr = (uint32_t *)k_malloc(ALTERA_MB_CMD_ADDR_MEM_SIZE);
-		if (!cmd_addr) {
-			LOG_ERR("Failed to allocate command memory");
-			return -ENOMEM;
-		}
-		resp_addr = (uint32_t *)k_malloc(ALTERA_MB_RESPONSE_MEM_SIZE);
-		if (!resp_addr) {
-			k_free(cmd_addr);
-			return -ENOMEM;
-		}
-#endif
 		cmd_addr[0] = ALTERA_MBOX_REQUEST_HEADER(cmd_id, 0, 0);
 	}
 	request.header = SIP_SVC_PROTO_HEADER(cmd_type, 0);
@@ -970,20 +813,12 @@ static int32_t altera_smc_send(uint32_t cmd_type, uint64_t function_identifier, 
 
 	if (trans_id == SIP_SVC_ID_INVALID) {
 		LOG_ERR("Mailbox send fail cmd_id=0x%x (no open or no free trans_id)", cmd_id);
-#if !defined(CONFIG_SOC_AGILEX5)
-		k_free(cmd_addr);
-		k_free(resp_addr);
-#endif
 		return -EBUSY;
 	}
 
 	LOG_DBG("Mailbox send ok: cmd_id=0x%x trans_id=%d", cmd_id, trans_id);
 	return 0;
 }
-
-/* Mailbox state of the sequence in progress, serialized by config_state */
-static struct fm_lock_data seq_lock;
-static struct fm_private_data seq_priv;
 
 /* Send one mailbox command; altera_cmd_send_callback() moves curr_stage on */
 static int32_t altera_reconfig_mbox_cmd(uint32_t cmd_id)
@@ -1052,19 +887,17 @@ static int32_t altera_reconfig_seq_begin(void)
 		return ret;
 	}
 
-#if defined(CONFIG_SOC_AGILEX5)
 	/*
 	 * U-Boot path: FPGA_CONFIG_START does isolation (CONFIG_COMP), remapper,
 	 * CANCEL, RECONFIG. Skip Zephyr CONFIG_COMP; CANCEL/RECONFIG below take
 	 * the mailbox session for V2 DATA.
 	 */
 	LOG_DBG("-> FPGA_CONFIG_START");
-	ret = agx5_fpga_config_start();
+	ret = altera_fpga_config_start();
 	if (ret != 0) {
 		LOG_ERR("FPGA_CONFIG_START failed ret=%d", ret);
 		goto close;
 	}
-#endif
 
 	LOG_DBG("-> CANCEL");
 	curr_stage = FPGA_CANCEL_STAGE;
@@ -1226,9 +1059,158 @@ static uint32_t altera_config_thread_start(char *image_ptr, uint32_t img_size)
 	return 0;
 }
 
+/* Called from the thread that holds config_state for the whole bitstream */
+static int32_t altera_stream_end(bool data_ok)
+{
+	int32_t ret;
+
+	/* Wait for chunks in flight also on error: their slots are reused next time */
+	if (altera_data_drain() != 0) {
+		data_ok = false;
+	}
+
+	ret = altera_reconfig_seq_end(data_ok);
+	if ((ret == 0) && !data_ok) {
+		ret = -EIO;
+	}
+
+	altera_stream_active = false;
+	k_mutex_unlock(&config_state);
+
+	return ret;
+}
+
+static int32_t altera_stream_begin(void)
+{
+	int32_t ret;
+
+	if (k_mutex_lock(&config_state, K_NO_WAIT) != 0) {
+		LOG_ERR("Failed to acquire mutex lock");
+		return -EBUSY;
+	}
+
+	LOG_INF("FPGA FULL config start (V2 mailbox, chunked)");
+
+	ret = altera_reconfig_seq_begin();
+	if (ret != 0) {
+		k_mutex_unlock(&config_state);
+		return ret;
+	}
+
+	ret = altera_data_pipe_init();
+	if (ret != 0) {
+		(void)altera_reconfig_seq_end(false);
+		k_mutex_unlock(&config_state);
+		return ret;
+	}
+
+	altera_stream_active = true;
+
+	return 0;
+}
+
+/*
+ * The SDM stops taking RECONFIG_DATA if it runs out of data before the start
+ * of the CORE section is queued, so the first chunk has to reach into it.
+ */
+static bool altera_reaches_core_section(const uint32_t *buf, uint32_t len)
+{
+	for (uint32_t off = ALTERA_SECTION_ALIGN;
+	     (off + ((ALTERA_SECTION_NAME_WORD + 1U) * sizeof(uint32_t))) <= len;
+	     off += ALTERA_SECTION_ALIGN) {
+		const uint32_t *hdr = &buf[off / sizeof(uint32_t)];
+
+		if ((hdr[0] == ALTERA_SECTION_MAGIC) &&
+		    (hdr[ALTERA_SECTION_NAME_WORD] == ALTERA_SECTION_NAME_CORE)) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/* One fpga_load() call of a chunked bitstream; a short chunk is the last one */
+static int32_t altera_stream_chunk(const char *buf, uint32_t len)
+{
+	bool last = (len < CONFIG_FPGA_LOAD_CHUNK_SIZE);
+	uintptr_t phys = POINTER_TO_UINT(buf);
+	uint32_t sent = 0;
+	int32_t ret = 0;
+
+	/* The SDM takes the address as a 32-bit offset from the start of DRAM */
+	if ((len > 0U) && ((phys < ALTERA_DRAM_BASE) ||
+			   (((uint64_t)phys - ALTERA_DRAM_BASE + len) > (UINT64_C(1) << 32)))) {
+		ret = -EFAULT;
+	} else if ((len > 0U) && !IS_ALIGNED(phys, ALTERA_DATA_ALIGN)) {
+		LOG_ERR("Bitstream buffer %p not %u-byte aligned", (void *)buf, ALTERA_DATA_ALIGN);
+		ret = -EINVAL;
+	} else if (!altera_stream_active && !last &&
+		   !altera_reaches_core_section((const uint32_t *)buf, len)) {
+		LOG_ERR("First %u-byte chunk ends before the CORE section of the bitstream, "
+			"increase CONFIG_FPGA_LOAD_CHUNK_SIZE", len);
+		ret = -EINVAL;
+	} else if (!altera_stream_active) {
+		ret = altera_stream_begin();
+		if (ret != 0) {
+			return ret;
+		}
+	}
+
+	if ((ret == 0) && (len > 0U)) {
+		/*
+		 * Split into equal pieces of at most one DMA block: the SDM fails
+		 * a tiny remainder (a 16-byte one failed with HW_NOT_RDY).
+		 */
+		uint32_t pieces = DIV_ROUND_UP(len, fpga_reconfig_dma_block_size);
+		uint32_t piece_len = ROUND_UP(DIV_ROUND_UP(len, pieces), ALTERA_SDM_DATA_ALIGN);
+
+		sys_cache_data_flush_range((void *)buf, len);
+
+		while (sent < len) {
+			uint32_t piece = MIN(len - sent, piece_len);
+			int32_t slot = altera_data_slot_get();
+
+			if (slot < 0) {
+				ret = slot;
+				break;
+			}
+
+			ret = altera_data_submit(slot, (uint32_t)(phys - ALTERA_DRAM_BASE + sent),
+						 piece, last && ((sent + piece) == len));
+			if (ret != 0) {
+				break;
+			}
+			sent += piece;
+		}
+	}
+
+	/* The caller reuses the buffer once this returns */
+	if ((ret == 0) && !last) {
+		ret = altera_data_drain();
+	}
+
+	if (ret != 0) {
+		if (altera_stream_active) {
+			(void)altera_stream_end(false);
+		}
+		return ret;
+	}
+
+	return last ? altera_stream_end(true) : 0;
+}
+
 int32_t altera_fpga_config_load(char *image_ptr, uint32_t img_size)
 {
 	uintptr_t phys = POINTER_TO_UINT(image_ptr);
+
+	/* A full chunk starts or continues a bitstream, a shorter one ends it */
+	if (altera_stream_active || (img_size == CONFIG_FPGA_LOAD_CHUNK_SIZE)) {
+		if ((image_ptr == NULL) && (img_size != 0U)) {
+			return -EFAULT;
+		}
+
+		return altera_stream_chunk(image_ptr, img_size);
+	}
 
 	if (image_ptr == NULL) {
 		return -EFAULT;
@@ -1242,9 +1224,15 @@ int32_t altera_fpga_config_load(char *image_ptr, uint32_t img_size)
 	 * The SDM takes the bitstream address as a 32-bit offset from the start
 	 * of DRAM, so the whole buffer must lie in the first 4 GiB of DRAM.
 	 */
-	if ((phys < ALTERA_AGX5_DRAM_BASE) ||
-	    (((uint64_t)phys - ALTERA_AGX5_DRAM_BASE + img_size) > (UINT64_C(1) << 32))) {
+	if ((phys < ALTERA_DRAM_BASE) ||
+	    (((uint64_t)phys - ALTERA_DRAM_BASE + img_size) > (UINT64_C(1) << 32))) {
 		return -EFAULT;
+	}
+
+	if (!IS_ALIGNED(phys, ALTERA_DATA_ALIGN)) {
+		LOG_ERR("Bitstream buffer %p not %u-byte aligned", (void *)image_ptr,
+			ALTERA_DATA_ALIGN);
+		return -EINVAL;
 	}
 
 	if (k_mutex_lock(&config_state, K_NO_WAIT)) {

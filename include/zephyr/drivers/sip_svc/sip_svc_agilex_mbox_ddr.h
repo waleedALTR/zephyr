@@ -11,20 +11,20 @@
 #include <stdint.h>
 
 #include <zephyr/devicetree.h>
+#include <zephyr/toolchain.h>
 
 /**
  * @file
- * @brief DDR mailbox buffer region for Agilex5 SiP SMC.
+ * @brief DDR mailbox buffer region for Agilex SiP SMC.
  *
  * External TF-A validates mailbox command buffers with is_address_in_ddr_range(),
  * which requires addresses >= BL31_LIMIT (0x82000000) on Agilex5. Zephyr SRAM
  * (mem0 @ 0x80100000) is below that limit, so mailbox buffers must be placed
- * in the MBOX_DDR linker region defined in devicetree.
+ * in the MBOX_DDR linker region defined in devicetree. Without a mbox_ddr
+ * node the buffers stay in the default data region.
  */
 
-#if !DT_NODE_EXISTS(DT_NODELABEL(mbox_ddr))
-#error "Agilex5 SiP mailbox buffers require DT node mbox_ddr"
-#endif
+#if DT_NODE_EXISTS(DT_NODELABEL(mbox_ddr))
 
 #define SOCFPGA_MBOX_DDR_BASE	DT_REG_ADDR(DT_NODELABEL(mbox_ddr))
 #define SOCFPGA_MBOX_DDR_SIZE	DT_REG_SIZE(DT_NODELABEL(mbox_ddr))
@@ -38,5 +38,18 @@ static inline bool sip_svc_is_mbox_ddr_buffer(const void *ptr)
 	return addr >= SOCFPGA_MBOX_DDR_BASE &&
 	       addr < (SOCFPGA_MBOX_DDR_BASE + SOCFPGA_MBOX_DDR_SIZE);
 }
+
+#else
+
+#define SOCFPGA_MBOX_DDR
+
+static inline bool sip_svc_is_mbox_ddr_buffer(const void *ptr)
+{
+	ARG_UNUSED(ptr);
+
+	return false;
+}
+
+#endif
 
 #endif /* ZEPHYR_INCLUDE_SIP_SVC_AGILEX_MBOX_DDR_H_ */

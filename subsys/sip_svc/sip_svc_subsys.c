@@ -565,7 +565,7 @@ static int sip_svc_request_handler(struct sip_svc_controller *ctrl)
 	++ctrl->active_job_cnt;
 
 	/* Trigger smc call */
-	LOG_INF("%s : triggering %s call", __func__, ctrl->method);
+	LOG_DBG("%s : triggering %s call", __func__, ctrl->method);
 	LOG_DBG("\theader         %08x", request.header);
 	LOG_DBG("\tresp_data_addr %08llx", request.resp_data_addr);
 	LOG_DBG("\tresp_data_size %d", request.resp_data_size);
@@ -639,7 +639,7 @@ static int sip_svc_async_response_handler(struct sip_svc_controller *ctrl)
 	}
 
 	/* Trigger SMC call */
-	LOG_INF("%s : triggering %s call", __func__, ctrl->method);
+	LOG_DBG("%s : triggering %s call", __func__, ctrl->method);
 	LOG_DBG("%s (polling async response)", ctrl->method);
 
 	sip_supervisory_call(ctrl->dev, a0, a1, a2, a3, a4, a5, a6, a7, &res);
