@@ -36,6 +36,11 @@ currently supported by Zephyr is summarized below:
      - Raspberry Pi VideoCore Firmware Interface
      - `Link <https://github.com/raspberrypi/firmware/wiki>`__
 
+   * - SDM
+     - Altera
+     - SoC FPGA Secure Device Manager mailbox
+     - `Link <https://www.intel.com/content/www/us/en/docs/programmable/683673/>`__
+
 API Reference
 *************
 

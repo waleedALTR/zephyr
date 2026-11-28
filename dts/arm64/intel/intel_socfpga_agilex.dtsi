@@ -66,6 +66,11 @@
 		status = "disabled";
 	};
 
+	sdm: sdm {
+		compatible = "altr,socfpga-sdm";
+		sip-svc = <&sip_smc>;
+	};
+
 	mem0: memory@10000000 {
 		reg = <0x10000000 0x200000>;
 		device_type = "memory";

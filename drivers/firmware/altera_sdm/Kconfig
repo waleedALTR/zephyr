@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: 2026 Muhammad Waleed Badar
+# SPDX-License-Identifier: Apache-2.0
+
+config ALTERA_SOCFPGA_SDM
+	bool "Altera SoC FPGA Secure Device Manager"
+	depends on DT_HAS_ALTR_SOCFPGA_SDM_ENABLED
+	depends on ARM_SIP_SVC_SUBSYS
+	depends on ARM_SIP_SVC_HAS_INTEL_SDM_MAILBOX_FIFO
+	help
+	  Mailbox commands to the Secure Device Manager of the Altera SoC FPGA
+	  families, sent through the SiP SVC service of the EL3 firmware. The
+	  driver registers as a client of the service at boot, so it is enabled
+	  by the drivers that send commands through it.
+
+if ALTERA_SOCFPGA_SDM
+
+config ALTERA_SOCFPGA_SDM_INIT_PRIORITY
+	int "Init priority"
+	default 60
+	help
+	  Later than ARM_SIP_SVC_SUBSYS_INIT_PRIORITY, the service the driver
+	  registers with.
+
+config HEAP_MEM_POOL_ADD_SIZE_ALTERA_SOCFPGA_SDM
+	int
+	default 5376
+	help
+	  The SiP SVC service takes ownership of the mailbox command and
+	  response buffers, which are allocated from the system heap. The
+	  default covers the largest response the mailbox returns and a short
+	  command.
+
+module = ALTERA_SOCFPGA_SDM
+module-str = altera_sdm
+source "subsys/logging/Kconfig.template.log_config"
+
+endif # ALTERA_SOCFPGA_SDM

@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 Muhammad Waleed Badar
+# SPDX-License-Identifier: Apache-2.0
+
+title: Altera SoC FPGA Secure Device Manager
+
+description: |
+  The Secure Device Manager configures the FPGA fabric, holds the device
+  state and serves monitoring, QSPI flash, remote system update and crypto
+  requests. Its mailbox is reached through the SiP SVC service of the EL3
+  firmware, so the referenced node must be enabled.
+
+compatible: "altr,socfpga-sdm"
+
+include: base.yaml
+
+properties:
+  sip-svc:
+    type: phandle
+    required: true
+    description: SiP SVC controller that forwards the mailbox commands.
