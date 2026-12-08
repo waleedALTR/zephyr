@@ -50,9 +50,12 @@ config ARM_SIP_SVC_SUBSYS_MAX_CLIENT_COUNT
 
 config ARM_SIP_SVC_SUBSYS_MAX_TRANSACTION_ID_COUNT
 	int
+	default 15 if ARM_SIP_SVC_HAS_INTEL_SDM_MAILBOX_FIFO
 	default 16
 	help
-	  Maximum number of transaction_id per client.
+	  Maximum number of transaction_id per client. The Intel SDM mailbox
+	  driver uses the transaction index as mailbox job ID, of which TF-A
+	  keeps the last one, 15, for its own commands.
 
 config ARM_SIP_SVC_SUBSYS_ASYNC_POLLING_DELAY
 	int "Delay used for polling asynchronous jobs in micro-seconds"

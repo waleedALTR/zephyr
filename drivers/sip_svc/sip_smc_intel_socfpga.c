@@ -26,6 +26,12 @@ LOG_MODULE_REGISTER(intel_socfpga_agilex_sip_smc, CONFIG_ARM_SIP_SVC_DRIVER_LOG_
 
 #define DT_SIP_SMC DT_COMPAT_GET_ANY_STATUS_OKAY(DT_DRV_COMPAT)
 
+/* TF-A sends its own mailbox commands with job ID 15 and keeps their responses */
+#define SIP_SVC_MBOX_ATF_JOB_ID 15
+
+BUILD_ASSERT(CONFIG_ARM_SIP_SVC_SUBSYS_MAX_TRANSACTION_ID_COUNT <= SIP_SVC_MBOX_ATF_JOB_ID,
+	     "Transaction indexes are used as mailbox job IDs, of which TF-A uses the last one");
+
 static bool intel_sip_smc_plat_func_id_valid(const struct device *dev, uint32_t command,
 					     uint32_t func_id)
 {
