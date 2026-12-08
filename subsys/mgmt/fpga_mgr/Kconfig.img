@@ -1,0 +1,76 @@
+# Copyright (c) 2026, Altera Corporation.
+# SPDX-License-Identifier: Apache-2.0
+
+DT_CHOSEN_Z_FPGA_BITSTREAM_PARTITION := zephyr,fpga-bitstream-partition
+
+config FPGA_MGR_LOADER_IMG
+	bool "Image loader"
+	default y
+	depends on FLASH_MAP
+	depends on ZEPHYR_MCUBOOT_MODULE
+	help
+	  Enable FPGA_MGR_LOADER_IMG, which loads a bitstream stored in a
+	  flash partition as an MCUboot image, as written by imgtool, so the
+	  partition needs no file system to record the bitstream size. The
+	  image is marked as an FPGA image by a custom TLV of type 0x4650,
+	  added with imgtool sign --custom-tlv 0x4650 0x00; an image without
+	  it, such as an application image, is rejected. The image can be
+	  written with any tool, for example uploaded with the MCUmgr FPGA
+	  management group. Only the image header layout comes from the
+	  MCUboot module; MCUboot itself does not have to be the bootloader.
+
+if FPGA_MGR_LOADER_IMG
+
+config FPGA_MGR_LOADER_IMG_VERIFY_SHA256
+	bool "Verify the SHA-256 hash of FPGA images"
+	default y
+	select FLASH_AREA_CHECK_INTEGRITY
+	help
+	  Check the SHA-256 hash TLV of the image before the bitstream is
+	  passed to the driver. This detects corrupted or partially written
+	  images. Image signatures are not verified.
+
+config FPGA_MGR_LOADER_IMG_HASH_BUF_SIZE
+	int "FPGA image hash read size"
+	default 4096
+	depends on FPGA_MGR_LOADER_IMG_VERIFY_SHA256
+	help
+	  Size in bytes of the static buffer the image is read from flash
+	  through to hash it.
+
+config FPGA_MGR_LOADER_IMG_VERSION_MAJOR
+	int "Major version of the FPGA images the application accepts"
+	default -1
+	range -1 255
+	help
+	  Load and select as the boot slot only FPGA images with this major
+	  version in their image header, set with imgtool sign --version. The
+	  major version is meant to change when the interface of the design to
+	  the application changes, such as the address map, the interrupts or
+	  the registers of its IP, so an application is not started on a design
+	  it was not written for. Images with another major version can still
+	  be written and described. -1 accepts any version.
+
+config FPGA_MGR_LOADER_IMG_BOOT_PARTITION
+	def_bool $(dt_chosen_enabled,$(DT_CHOSEN_Z_FPGA_BITSTREAM_PARTITION))
+	help
+	  The zephyr,fpga-bitstream-partition chosen node names the partition
+	  that FPGA_MGR_LOAD_ON_BOOT loads.
+
+config FPGA_MGR_LOADER_IMG_BOOT_SLOT
+	bool "Boot slot selection in the settings"
+	depends on SETTINGS
+	depends on $(dt_nodelabel_enabled,fpga_slot0_partition)
+	help
+	  Store the number of the FPGA slot that FPGA_MGR_LOAD_ON_BOOT loads
+	  in the settings key fpga_mgr/boot_slot, so the slot can be changed
+	  at run time with fpga_mgr_img_boot_slot_set(). The FPGA slots are
+	  the flash partitions with the node labels fpga_slot0_partition to
+	  fpga_slot3_partition. Until a slot is stored, the partition of the
+	  zephyr,fpga-bitstream-partition chosen node is loaded.
+
+	  The setting is read from its storage during the load at boot, which
+	  initializes the settings subsystem; the settings backend must be
+	  usable at FPGA_MGR_LOAD_ON_BOOT_PRIORITY.
+
+endif # FPGA_MGR_LOADER_IMG
