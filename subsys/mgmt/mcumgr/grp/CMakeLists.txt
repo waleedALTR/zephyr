@@ -5,6 +5,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 
+add_subdirectory_ifdef(CONFIG_MCUMGR_GRP_FPGA           fpga_mgmt)
 add_subdirectory_ifdef(CONFIG_MCUMGR_GRP_FS             fs_mgmt)
 add_subdirectory_ifdef(CONFIG_MCUMGR_GRP_IMG            img_mgmt)
 add_subdirectory_ifdef(CONFIG_MCUMGR_GRP_IMG_CLIENT     img_mgmt_client)

@@ -1,0 +1,48 @@
+# Copyright (c) 2026, Altera Corporation.
+# SPDX-License-Identifier: Apache-2.0
+
+menuconfig MCUMGR_GRP_FPGA
+	bool "MCUmgr handlers for FPGA management"
+	depends on FPGA_MGR_LOADER_IMG
+	depends on FLASH_PAGE_LAYOUT
+	depends on $(dt_nodelabel_enabled,fpga_slot0_partition)
+	select STREAM_FLASH
+	imply STREAM_FLASH_ERASE
+	select MCUMGR_SMP_CBOR_MIN_DECODING_LEVEL_2
+	select MCUMGR_SMP_CBOR_MIN_ENCODING_LEVEL_3 if ZCBOR_CANONICAL
+	help
+	  Enables MCUmgr handlers that upload FPGA images to the FPGA slots,
+	  list and erase them, and load them with fpga_mgr. The FPGA slots
+	  are the flash partitions with the node labels fpga_slot0_partition
+	  to fpga_slot3_partition. They hold MCUboot images, as written by
+	  imgtool, and are separate from the application image slots of the
+	  image management group.
+
+	  This option allows MCUmgr clients to reconfigure the FPGA. Use of
+	  this feature in production without a secured transport is strongly
+	  discouraged.
+
+if MCUMGR_GRP_FPGA
+
+config MCUMGR_GRP_FPGA_WRITE_BUF_SIZE
+	int "Flash write buffer size"
+	default 512
+	help
+	  Size in bytes of the buffer uploaded data is collected in before it
+	  is written to the FPGA slot. It must be a multiple of the write
+	  block size of the flash and not larger than its erase page.
+
+config MCUMGR_GRP_FPGA_ERASE_HEADER_ONLY
+	bool "Erase only the image header"
+	help
+	  Let the erase command erase only the first erase page of an FPGA
+	  slot, which holds the image header, instead of the whole slot. This
+	  is enough to invalidate the image and avoids the long erase of a
+	  large slot in the command handler, but leaves the bitstream in the
+	  flash until the next upload overwrites it.
+
+module = MCUMGR_GRP_FPGA
+module-str = mcumgr_grp_fpga
+source "subsys/logging/Kconfig.template.log_config"
+
+endif # MCUMGR_GRP_FPGA

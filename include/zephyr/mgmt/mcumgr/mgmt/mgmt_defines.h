@@ -91,6 +91,9 @@ enum mcumgr_group_t {
 	 *  Zephyr-specific: Basic group
 	 */
 	ZEPHYR_MGMT_GRP_BASIC	= (MGMT_GROUP_ID_PERUSER - 1),
+
+	/** Zephyr-specific: FPGA management group */
+	ZEPHYR_MGMT_GRP_FPGA	= (MGMT_GROUP_ID_PERUSER - 2),
 };
 
 /**
