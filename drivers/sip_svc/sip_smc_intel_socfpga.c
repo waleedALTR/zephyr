@@ -15,9 +15,6 @@
 #include <zephyr/cache.h>
 #include <zephyr/sys/device_mmio.h>
 
-#if defined(CONFIG_SOC_AGILEX5)
-#include <zephyr/drivers/sip_svc/sip_svc_agilex_mbox_ddr.h>
-#endif
 
 #include <zephyr/logging/log.h>
 
@@ -142,13 +139,7 @@ static void intel_sip_smc_plat_free_async_memory(const struct device *dev,
 	 * process the async request.
 	 */
 	if (request->a2) {
-#if defined(CONFIG_SOC_AGILEX5)
-		if (!sip_svc_is_mbox_ddr_buffer((void *)request->a2)) {
-			k_free((void *)request->a2);
-		}
-#else
 		k_free((void *)request->a2);
-#endif
 	}
 }
 

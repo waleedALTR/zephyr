@@ -485,13 +485,6 @@
 		device_type = "memory";
 	};
 
-	/* SiP mailbox buffers for TF-A (must be >= BL31_LIMIT) */
-	mbox_ddr: memory@82000000 {
-		compatible = "zephyr,memory-region", "mmio-sram";
-		reg = <0x82000000 0x10000>;
-		zephyr,memory-region = "MBOX_DDR";
-	};
-
 	/* Mailbox commands and responses of the SiP SMC driver, shared with TF-A */
 	mbox_shm: memory@82010000 {
 		compatible = "mmio-sram";
