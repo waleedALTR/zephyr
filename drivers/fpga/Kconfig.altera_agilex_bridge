@@ -5,6 +5,49 @@
 
 config ALTERA_AGILEX_BRIDGE_FPGA
 	bool "ALTERA fpga driver"
+	depends on DT_HAS_ALTR_SOCFPGA_AGILEX_BRIDGE_ENABLED
+	depends on DT_HAS_ALTR_SOCFPGA_SDM_ENABLED
 	depends on ARM_SIP_SVC_SUBSYS
+	depends on ARM_SIP_SVC_HAS_INTEL_SDM_MAILBOX_FIFO
+	select ALTERA_SOCFPGA_SDM
+	select DEVICE_DEINIT_SUPPORT
+	select FPGA_HAS_LOAD_STREAM
 	help
-	  Enable ALTERA FPGA driver.
+	  Enable ALTERA FPGA driver. It loads a full bitstream into the
+	  fabric through the Secure Device Manager, switches the bridges
+	  between the HPS and the fabric, and initializes the soft IP
+	  described by the child nodes of the bridges node once the fabric
+	  is configured.
+
+if ALTERA_AGILEX_BRIDGE_FPGA
+
+# The SDM reads a bitstream from the buffer of the caller, which must be at
+# least 16-byte aligned and is written back from the data cache by line
+configdefault FPGA_LOAD_BUFFER_ALIGNMENT
+	default DCACHE_LINE_SIZE if DCACHE && DCACHE_LINE_SIZE > 16
+	default 16
+
+config ALTERA_FPGA_DRAM_BASE
+	hex "DRAM base address as seen by the SDM"
+	default 0x80000000 if SOC_AGILEX5
+	default 0x0
+	help
+	  Physical address the SDM sees as address 0 when it reads a bitstream
+	  from DRAM. RECONFIG_DATA carries the bitstream address as a 32-bit
+	  offset from this base. TF-A for the Agilex 5 programs the SDM address
+	  remapper to the start of DRAM; set 0 where the SDM takes absolute
+	  addresses.
+
+config ALTERA_FPGA_FIRST_BLOCK_SIZE
+	int "Size of the first bitstream block"
+	default 1048560
+	range 4096 1048560
+	depends on FPGA_LOAD_STREAM
+	help
+	  Number of bytes of a streamed bitstream that are collected and sent
+	  to the SDM in one command before the remaining blocks. The SDM
+	  stops taking data unless the first command reaches into the core
+	  section of the bitstream. The default is the largest block the SDM
+	  accepts. Must be a multiple of 16.
+
+endif # ALTERA_AGILEX_BRIDGE_FPGA

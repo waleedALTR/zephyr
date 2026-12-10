@@ -57,6 +57,10 @@
 
 	fpga0: bridges {
 		compatible = "altr,socfpga-agilex-bridge";
+		firmware = <&sdm>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
 	};
 
 	sip_smc: smc {

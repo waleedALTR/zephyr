@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: 2026 Muhammad Waleed Badar
+# SPDX-License-Identifier: Apache-2.0
+
+title: Intel SoC FPGA HPS bridges
+
+description: |
+  The bridges between the hard processor system and the FPGA fabric of the
+  Agilex families. The FPGA driver enables and disables them and programs
+  the fabric through the Secure Device Manager.
+
+  Soft IP in the fabric is described by child nodes, with zephyr,deferred-init
+  so that it is not initialized at boot, when the fabric may be unconfigured.
+  The driver initializes the children once a bitstream is loaded and
+  deinitializes them before the fabric is reconfigured.
+
+compatible: "altr,socfpga-agilex-bridge"
+
+include: base.yaml
+
+properties:
+  firmware:
+    type: phandle
+    required: true
+    description: Secure Device Manager that owns the bridges and the fabric.
+
+  "#address-cells":
+    type: int
+    const: 1
+
+  "#size-cells":
+    type: int
+    const: 1

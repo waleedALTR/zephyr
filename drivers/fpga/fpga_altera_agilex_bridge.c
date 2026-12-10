@@ -1,5 +1,6 @@
 /*
  * Copyright (c) 2024, Intel Corporation.
+ * Copyright (c) 2026, Altera Corporation.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -7,411 +8,211 @@
 #define DT_DRV_COMPAT altr_socfpga_agilex_bridge
 
 #include <errno.h>
+#include <string.h>
+
+#include <zephyr/cache.h>
 #include <zephyr/device.h>
-#include <zephyr/sip_svc/sip_svc.h>
-#include <zephyr/drivers/sip_svc/sip_svc_agilex_smc.h>
+#include <zephyr/drivers/firmware/altera_sdm/altera_sdm.h>
 #include <zephyr/drivers/fpga.h>
+#include <zephyr/drivers/sip_svc/sip_svc_agilex_smc.h>
+#include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+
 #include "fpga_altera_agilex_bridge.h"
 
-LOG_MODULE_REGISTER(fpga_altera, CONFIG_FPGA_LOG_LEVEL);
+LOG_MODULE_REGISTER(altera_fpga, CONFIG_FPGA_LOG_LEVEL);
 
-struct fpga_bridge_dev_data {
-	/* SiP SVC controller */
-	struct sip_svc_controller *mailbox_smc_dev;
-	/* SiP SVC client token id */
-	uint32_t mailbox_client_token;
-};
+BUILD_ASSERT(CONFIG_FPGA_INIT_PRIORITY > CONFIG_ALTERA_SOCFPGA_SDM_INIT_PRIORITY,
+	     "The FPGA driver sends its commands through the SDM, which must come up first");
 
-#define MAX_TIMEOUT_MSECS (1 * 1000UL)
+BUILD_ASSERT((CONFIG_FPGA_LOAD_BUFFER_ALIGNMENT % ALTERA_FPGA_SDM_DATA_ALIGN) == 0,
+	     "The buffer alignment must be a multiple of the SDM data alignment");
 
-/**
- * @brief Open SiP SVC client session
- *
- * @return 0 on success or negative value on failure
+#if defined(CONFIG_FPGA_LOAD_STREAM)
+BUILD_ASSERT((CONFIG_ALTERA_FPGA_FIRST_BLOCK_SIZE % ALTERA_FPGA_SDM_DATA_ALIGN) == 0 &&
+		     (CONFIG_FPGA_LOAD_STREAM_BLOCK_SIZE % ALTERA_FPGA_SDM_DATA_ALIGN) == 0,
+	     "The first block and stream block sizes must be multiples of the SDM data alignment");
+
+/*
+ * The SDM takes the rest of a bitstream only if the first RECONFIG_DATA
+ * command reaches into its core section, so the start of a stream is
+ * collected here and sent as one command, whatever the stream block size is.
  */
-static int32_t svc_client_open(const struct device *dev)
+static uint8_t altera_fpga_first_block[CONFIG_ALTERA_FPGA_FIRST_BLOCK_SIZE]
+	__aligned(CONFIG_FPGA_LOAD_BUFFER_ALIGNMENT);
+#endif /* CONFIG_FPGA_LOAD_STREAM */
+
+/*
+ * Send a mailbox command with len argument words and wait for its response,
+ * which must hold resp_words words. Returns 0, the positive error code of the
+ * response header, or a negative errno.
+ */
+static int altera_fpga_mailbox(const struct device *dev, uint32_t cmd, const uint32_t *args,
+			       size_t len, uint32_t *resp, size_t resp_words, k_timeout_t timeout)
 {
-	if (!dev) {
-		LOG_ERR("No such device found");
-		return -ENODEV;
+	const struct altera_fpga_config *config = dev->config;
+	size_t resp_len = resp_words;
+	int ret;
+
+	ret = altera_sdm_send(config->sdm, ALTERA_SDM_CALL_MAILBOX, cmd, args, len, resp, &resp_len,
+			      timeout);
+	if (ret == 0 && resp_len < resp_words) {
+		LOG_ERR("Command 0x%x got a short response: %zu words", cmd, resp_len);
+		return -EIO;
 	}
 
-	struct fpga_bridge_dev_data *const data = (struct fpga_bridge_dev_data *const)(dev->data);
+	return ret;
+}
 
-	if ((!data->mailbox_smc_dev) || (data->mailbox_client_token == 0)) {
-		LOG_ERR("Mailbox client is not registered");
-		return -ENODEV;
+/* Call a SiP SVC function of TF-A with len argument registers, from a1 on */
+static int altera_fpga_smc(const struct device *dev, uint32_t func_id, const uint32_t *args,
+			   size_t len)
+{
+	const struct altera_fpga_config *config = dev->config;
+	size_t resp_len = 0;
+	int ret;
+
+	ret = altera_sdm_send(config->sdm, ALTERA_SDM_CALL_SMC, func_id, args, len, NULL, &resp_len,
+			      ALTERA_FPGA_CMD_TIMEOUT);
+	if (ret > 0) {
+		LOG_ERR("SiP SVC call 0x%x failed: status %d", func_id, ret);
+		return -EIO;
 	}
 
-	if (sip_svc_open(data->mailbox_smc_dev, data->mailbox_client_token,
-			 K_MSEC(MAX_TIMEOUT_MSECS))) {
-		LOG_ERR("Mailbox client open fail");
-		return -ENODEV;
+	return ret;
+}
+
+/* 0 when the design runs, -EINPROGRESS while configuring, -EIO when it failed */
+static int altera_fpga_status_decode(const uint32_t *status)
+{
+	switch (status[ALTERA_FPGA_STATUS_STATE]) {
+	case ALTERA_SDM_CFGSTAT_CONFIG:
+	case ALTERA_SDM_CFGSTAT_VAB_PREAUTH:
+		return -EINPROGRESS;
+	case ALTERA_SDM_CFGSTAT_IDLE:
+		break;
+	default:
+		return -EIO;
+	}
+
+	if ((status[ALTERA_FPGA_STATUS_PIN] & ALTERA_SDM_PIN_NSTATUS) == 0U) {
+		return -EIO;
+	}
+
+	if ((status[ALTERA_FPGA_STATUS_SOFTFUNC] & ALTERA_SDM_SOFTFUNC_CONF_DONE) == 0U ||
+	    (status[ALTERA_FPGA_STATUS_SOFTFUNC] & ALTERA_SDM_SOFTFUNC_INIT_DONE) == 0U) {
+		return -EINPROGRESS;
 	}
 
 	return 0;
 }
 
-/**
- * @brief Close the svc client
- *
- * @return 0 on success or negative value on fail
- */
-static int32_t svc_client_close(const struct device *dev)
+/* Read the status words with the given status command */
+static int altera_fpga_status_read(const struct device *dev, uint32_t cmd, uint32_t *status)
 {
-	int32_t err;
-	uint32_t cmd_size = sizeof(uint32_t);
-	struct sip_svc_request request;
+	int ret;
 
-	if (!dev) {
-		LOG_ERR("No such device found");
-		return -ENODEV;
+	ret = altera_fpga_mailbox(dev, cmd, NULL, 0, status, ALTERA_FPGA_STATUS_WORDS,
+				  ALTERA_FPGA_CMD_TIMEOUT);
+	if (ret > 0) {
+		LOG_ERR("Status command 0x%x failed: error 0x%x", cmd, ret);
+		return -EIO;
 	}
 
-	struct fpga_bridge_dev_data *const data = (struct fpga_bridge_dev_data *const)(dev->data);
-
-	uint32_t *cmd_addr = (uint32_t *)k_malloc(cmd_size);
-
-	if (!cmd_addr) {
-		return -ENOMEM;
-	}
-
-	/* Fill the SiP SVC buffer with CANCEL request */
-	*cmd_addr = MAILBOX_CANCEL_COMMAND;
-
-	request.header = SIP_SVC_PROTO_HEADER(SIP_SVC_PROTO_CMD_ASYNC, 0);
-	request.a0 = SMC_FUNC_ID_MAILBOX_SEND_COMMAND;
-	request.a1 = 0;
-	request.a2 = (uint64_t)cmd_addr;
-	request.a3 = (uint64_t)cmd_size;
-	request.a4 = 0;
-	request.a5 = 0;
-	request.a6 = 0;
-	request.a7 = 0;
-	request.resp_data_addr = (uint64_t)NULL;
-	request.resp_data_size = 0;
-	request.priv_data = NULL;
-
-	err = sip_svc_close(data->mailbox_smc_dev, data->mailbox_client_token, &request);
-	if (err) {
-		k_free(cmd_addr);
-		LOG_ERR("Mailbox client close fail (%d)", err);
-	}
-
-	return err;
+	return ret;
 }
 
-/**
- * @brief Call back function which we receive when we send the data
- * based on the current stage it will collect the data
- *
- * @param[in] c_token Token id for our svc services
- * @param[in] response Buffer will contain the response
- *
- * @return void
- */
-static void smc_callback(uint32_t c_token, struct sip_svc_response *response)
+/* Read the configuration state with the given status command */
+static int altera_fpga_state(const struct device *dev, uint32_t cmd)
 {
-	if (response == NULL) {
-		return;
+	uint32_t status[ALTERA_FPGA_STATUS_WORDS];
+	int ret;
+
+	ret = altera_fpga_status_read(dev, cmd, status);
+	if (ret != 0) {
+		return ret;
 	}
 
-	uint32_t *resp_data = NULL;
-	uint32_t resp_len = 0;
-	uint32_t mbox_idx = 0;
+	ret = altera_fpga_status_decode(status);
+	if (ret == -EIO) {
+		LOG_ERR("Configuration error: state 0x%x, pins 0x%x, location 0x%x, details 0x%x",
+			status[ALTERA_FPGA_STATUS_STATE], status[ALTERA_FPGA_STATUS_PIN],
+			status[ALTERA_FPGA_STATUS_ERROR_LOCATION],
+			status[ALTERA_FPGA_STATUS_ERROR_DETAILS]);
+	}
 
-	struct sip_svc_private_data *private_data =
-		(struct sip_svc_private_data *)response->priv_data;
-	union mailbox_response_header response_header;
+	return ret;
+}
 
-	LOG_DBG("SiP SVC callback");
+/* TF-A switches the bridges, bit 1 of its first argument applies the mask */
+static int altera_fpga_switch_bridges(const struct device *dev, bool enable)
+{
+	const uint32_t args[] = {0, (enable ? BIT(0) : 0U) | BIT(1), ALTERA_FPGA_BRIDGE_MASK};
 
-	LOG_DBG("\tresponse data below:");
-	LOG_DBG("\theader=%08x", response->header);
-	LOG_DBG("\ta0=%016lx", response->a0);
-	LOG_DBG("\ta1=%016lx", response->a1);
-	LOG_DBG("\ta2=%016lx", response->a2);
-	LOG_DBG("\ta3=%016lx", response->a3);
+	return altera_fpga_smc(dev, SMC_FUNC_ID_SET_HPS_BRIDGES, args, ARRAY_SIZE(args));
+}
 
-	private_data->response.header = response->header;
-	private_data->response.a0 = response->a0;
-	private_data->response.a1 = response->a1;
-	private_data->response.a2 = response->a2;
-	private_data->response.a3 = response->a3;
-	private_data->response.resp_data_size = response->resp_data_size;
+/*
+ * The soft IP in the fabric is only reachable while the fabric is configured
+ * and the bridges are enabled, so its deferred devices are initialized after
+ * the bridges are enabled and deinitialized before they are disabled.
+ */
+static void altera_fpga_child_nodes(const struct device *dev, bool init)
+{
+	const struct altera_fpga_config *config = dev->config;
+	const struct device *child;
+	int ret;
 
-	/* Condition to check only for the mailbox command not for the non-mailbox command */
-	if (response->resp_data_size) {
-		resp_data = (uint32_t *)response->resp_data_addr;
-		resp_len = response->resp_data_size / 4;
-		private_data->mbox_response_len = resp_len;
-		if (resp_data && resp_len) {
-			response_header = (union mailbox_response_header)resp_data[0];
-			private_data->mbox_response_data =
-				(uint32_t *)k_malloc(sizeof(uint32_t) * resp_len);
-			if (!private_data->mbox_response_data) {
-				LOG_ERR("Failed to allocate memory for mailbox response data");
-				k_free((char *)response->resp_data_addr);
-				k_sem_give(&(private_data->smc_sem));
-				return;
-			}
-			for (mbox_idx = 0; mbox_idx < resp_len; mbox_idx++) {
-				LOG_DBG("\t\t[%4d] %08x", mbox_idx, resp_data[mbox_idx]);
-				private_data->mbox_response_data[mbox_idx] = resp_data[mbox_idx];
-			}
+	for (size_t i = 0; i < config->num_children; i++) {
+		child = config->children[i];
+		if (child == NULL) {
+			continue;
+		}
+
+		if (init) {
+			ret = device_init(child);
 		} else {
-			LOG_ERR("\t\tInvalid addr (%p) or len (%d)", resp_data, resp_len);
-		}
-	}
-	/* Condition for non-mailbox command*/
-	else {
-		LOG_DBG("Response Data size is zero !!");
-	}
-
-	/* Client only responsible to free the response data memory space,
-	 * the command data memory space had been freed by SiP SVC service.
-	 */
-	if (response->resp_data_addr) {
-		LOG_DBG("\tFree response memory %p", (char *)response->resp_data_addr);
-		k_free((char *)response->resp_data_addr);
-	}
-
-	k_sem_give(&(private_data->smc_sem));
-}
-
-/**
- * @brief Send the data to SiP SVC service layer
- *	based on the command type further data will be send to SDM using mailbox
- *
- * @param[in] cmd_type Command type (Mailbox or Non-Mailbox)
- * @param[in] function_identifier Function identifier for each command type
- * @param[in] cmd_request
- * @param[in] private_data
- *
- * @return 0 on success or negative value on fail
- */
-static int32_t smc_send(const struct device *dev, uint32_t cmd_type, uint64_t function_identifier,
-			uint32_t *cmd_request, struct sip_svc_private_data *private_data)
-{
-	int32_t trans_id = 0;
-	uint32_t *cmd_addr = NULL;
-	uint32_t *resp_addr = NULL;
-	struct sip_svc_request request;
-
-	if (!dev) {
-		LOG_ERR("No such device found");
-		return -ENODEV;
-	}
-
-	struct fpga_bridge_dev_data *const data = (struct fpga_bridge_dev_data *const)(dev->data);
-
-	if (!data->mailbox_smc_dev) {
-		LOG_ERR("Mailbox client is not registered");
-		return -ENODEV;
-	}
-
-	if (cmd_type == SIP_SVC_PROTO_CMD_ASYNC) {
-		cmd_addr = (uint32_t *)k_malloc(FPGA_MB_CMD_ADDR_MEM_SIZE);
-		if (!cmd_addr) {
-			LOG_ERR("Failed to allocate command memory");
-			return -ENOMEM;
-		}
-		cmd_addr[MBOX_CMD_HEADER_INDEX] =
-			MBOX_REQUEST_HEADER(cmd_request[SMC_REQUEST_A2_INDEX], 0, 0);
-		resp_addr = (uint32_t *)k_malloc(FPGA_MB_RESPONSE_MEM_SIZE);
-		if (!resp_addr) {
-			k_free(cmd_addr);
-			return -ENOMEM;
+			ret = device_is_ready(child) ? device_deinit(child) : 0;
 		}
 
-		request.a2 = (uint64_t)cmd_addr;
-		request.a3 = sizeof(uint32_t);
-		request.resp_data_addr = (uint64_t)resp_addr;
-		request.resp_data_size = FPGA_MB_RESPONSE_MEM_SIZE;
-
-#if defined(CONFIG_LOG)
-		for (int32_t mbox_idx = 0; mbox_idx < request.a3 / 4; mbox_idx++) {
-			LOG_DBG("\t [%d ] %08x", mbox_idx, cmd_addr[mbox_idx]);
+		if (ret != 0 && ret != -EALREADY) {
+			LOG_ERR("FPGA soft-IP %s %s failed (%d)", child->name,
+				init ? "init" : "deinit", ret);
 		}
-#endif
-
-	} else {
-		request.a2 = cmd_request[SMC_REQUEST_A2_INDEX];
-		request.a3 = cmd_request[SMC_REQUEST_A3_INDEX];
-		request.resp_data_addr = 0;
-		request.resp_data_size = 0;
 	}
-
-	/* Fill SiP SVC request buffer */
-	request.header = SIP_SVC_PROTO_HEADER(cmd_type, 0);
-	request.a0 = function_identifier;
-	request.a1 = 0;
-	request.a4 = 0;
-	request.a5 = 0;
-	request.a6 = 0;
-	request.a7 = 0;
-	request.priv_data = (void *)private_data;
-
-	/* Send SiP SVC request */
-	trans_id = sip_svc_send(data->mailbox_smc_dev, data->mailbox_client_token, &request,
-				smc_callback);
-
-	if (trans_id == SIP_SVC_ID_INVALID) {
-		LOG_ERR("SiP SVC send request fail");
-		if (cmd_type == SIP_SVC_PROTO_CMD_ASYNC) {
-			k_free(cmd_addr);
-			k_free(resp_addr);
-		}
-		return -EBUSY;
-	}
-
-	return 0;
-}
-
-/* Validate the Reconfig status response */
-static int32_t fpga_reconfig_status_validate(struct fpga_config_status *reconfig_status_resp)
-{
-	uint32_t ret = 0;
-
-	/* Check for any error */
-	ret = reconfig_status_resp->state;
-	if (ret == MBOX_CFGSTAT_VAB_BS_PREAUTH) {
-		return MBOX_CONFIG_STATUS_STATE_CONFIG;
-	}
-
-	if (ret && ret != MBOX_CONFIG_STATUS_STATE_CONFIG) {
-		return ret;
-	}
-
-	/* Make sure nStatus is not 0 */
-	ret = reconfig_status_resp->pin_status.pin_status;
-	if (!(ret & RECONFIG_PIN_STATUS_NSTATUS)) {
-		return MBOX_CFGSTAT_STATE_ERROR_HARDWARE;
-	}
-
-	ret = reconfig_status_resp->soft_function_status;
-	if ((ret & RECONFIG_SOFTFUNC_STATUS_CONF_DONE) &&
-	    (ret & RECONFIG_SOFTFUNC_STATUS_INIT_DONE) && !reconfig_status_resp->state) {
-		return 0; /* Configuration success */
-	}
-
-	return MBOX_CONFIG_STATUS_STATE_CONFIG;
-}
-
-/* Will send the SMC command to check the status of the FPGA */
-static int32_t fpga_config_ready_check(const struct device *dev)
-{
-	uint32_t smc_cmd[2] = {0};
-	int32_t ret = 0;
-	struct sip_svc_private_data priv_data;
-
-	/* Initialize the semaphore */
-	k_sem_init(&(priv_data.smc_sem), 0, 1);
-
-	smc_cmd[SMC_REQUEST_A2_INDEX] = FPGA_CONFIG_STATUS;
-	smc_cmd[SMC_REQUEST_A3_INDEX] = 0;
-
-	/* Sending the FPGA config status mailbox command */
-	ret = smc_send(dev, SIP_SVC_PROTO_CMD_ASYNC, SMC_FUNC_ID_MAILBOX_SEND_COMMAND, smc_cmd,
-				&priv_data);
-	if (ret) {
-		LOG_ERR("Failed to Send the Mailbox Command !!");
-		return -ECANCELED;
-	}
-
-	k_sem_take(&(priv_data.smc_sem), K_FOREVER);
-
-	/* Verify the SMC response */
-	if (!priv_data.response.resp_data_size &&
-		priv_data.mbox_response_len != FPGA_CONFIG_STATUS_RESPONSE_LEN) {
-		return -EINVAL;
-	}
-
-	if (!priv_data.mbox_response_data) {
-		LOG_ERR("Failed to allocate memory for mailbox response data");
-		return -ENOMEM;
-	}
-
-	/* Verify the FPGA config status response */
-	ret = fpga_reconfig_status_validate(
-		(struct fpga_config_status *)priv_data.mbox_response_data);
-
-	k_free(priv_data.mbox_response_data);
-
-	return ret;
-}
-
-static int32_t socfpga_bridges_reset(const struct device *dev, uint32_t enable)
-{
-	uint32_t smc_cmd[2] = {0};
-	int ret = 0;
-	struct sip_svc_private_data priv_data;
-
-	if (!dev) {
-		LOG_ERR("No such device found");
-		return -ENODEV;
-	}
-
-	/* Initialize the semaphore */
-	k_sem_init(&(priv_data.smc_sem), 0, 1);
-
-	smc_cmd[SMC_REQUEST_A2_INDEX] = FIELD_GET(BIT(0), enable);
-
-	smc_cmd[SMC_REQUEST_A2_INDEX] |= BIT(1);
-	smc_cmd[SMC_REQUEST_A3_INDEX] = BRIDGE_MASK;
-
-	ret = smc_send(dev, SIP_SVC_PROTO_CMD_SYNC, SMC_FUNC_ID_SET_HPS_BRIDGES, smc_cmd,
-				&priv_data);
-	if (ret) {
-		LOG_ERR("Failed to send the smc Command !!");
-		return ret;
-	}
-
-	/* Wait for the SiP SVC callback */
-	k_sem_take(&(priv_data.smc_sem), K_FOREVER);
-
-	/* Check error code */
-	if (priv_data.response.a0) {
-		ret = -ENOMSG;
-	}
-
-	return ret;
 }
 
 static int altera_fpga_on(const struct device *dev)
 {
-	int32_t ret = 0;
+	int ret;
 
-	if (!dev) {
-		LOG_ERR("No such device found");
-		return -ENODEV;
-	}
-
-	/* Opening SIP SVC session */
-	ret = svc_client_open(dev);
-	if (ret) {
-		LOG_ERR("Client open Failed!");
-		return ret;
-	}
-
-	/* Check FPGA status before bridge enable/disable */
-	ret = fpga_config_ready_check(dev);
-	if (ret) {
-		LOG_ERR("FPGA not ready. Bridge reset aborted!");
-		svc_client_close(dev);
+	/* The bridges are only touched while the fabric is configured and running */
+	if (altera_fpga_state(dev, ALTERA_SDM_CMD_CONFIG_STATUS) != 0) {
+		LOG_WRN("FPGA not ready, bridges not enabled");
 		return -EIO;
 	}
 
-	/* Bridge reset */
-	ret = socfpga_bridges_reset(dev, 0x01);
-	if (ret) {
-		LOG_ERR("Bridge reset failed");
+	ret = altera_fpga_switch_bridges(dev, true);
+	if (ret != 0) {
+		LOG_ERR("Bridge enable failed (%d)", ret);
+		return ret;
 	}
 
-	/* Ignoring the return value to return bridge reset status */
-	if (svc_client_close(dev)) {
-		LOG_ERR("Unregistering & Closing failed");
+	altera_fpga_child_nodes(dev, true);
+
+	return 0;
+}
+
+/* Disable the bridges of a running design, after its soft IP is gone */
+static int altera_fpga_isolate(const struct device *dev)
+{
+	int ret;
+
+	altera_fpga_child_nodes(dev, false);
+
+	ret = altera_fpga_switch_bridges(dev, false);
+	if (ret != 0) {
+		LOG_ERR("Bridge disable failed (%d)", ret);
 	}
 
 	return ret;
@@ -419,63 +220,357 @@ static int altera_fpga_on(const struct device *dev)
 
 static int altera_fpga_off(const struct device *dev)
 {
-	int32_t ret = 0;
-
-	if (!dev) {
-		LOG_ERR("No such device found");
-		return -ENODEV;
-	}
-
-	/* Opening SIP SVC session */
-	ret = svc_client_open(dev);
-	if (ret) {
-		LOG_ERR("Client open Failed!");
-		return ret;
-	}
-
-	/* Check FPGA status before bridge enable/disable */
-	ret = fpga_config_ready_check(dev);
-	if (ret) {
-		LOG_ERR("FPGA not ready. Bridge reset aborted!");
-		svc_client_close(dev);
+	if (altera_fpga_state(dev, ALTERA_SDM_CMD_CONFIG_STATUS) != 0) {
+		LOG_WRN("FPGA not ready, bridges not disabled");
 		return -EIO;
 	}
 
-	/* Bridge reset */
-	ret = socfpga_bridges_reset(dev, 0x00);
-	if (ret) {
-		LOG_ERR("Bridge reset failed");
+	return altera_fpga_isolate(dev);
+}
+
+/* Isolate the fabric and start a full reconfiguration */
+static int altera_fpga_reconfig_begin(const struct device *dev)
+{
+	struct altera_fpga_data *data = dev->data;
+	const uint32_t start_args[] = {1U};
+	uint32_t status[ALTERA_FPGA_STATUS_WORDS];
+	uint32_t resp[ALTERA_FPGA_RECONFIG_WORDS];
+	int ret;
+
+	/*
+	 * Disabling the bridges is a handshake with the fabric, which only
+	 * answers while a design runs; an unconfigured fabric is isolated
+	 * already. A running design that cannot be isolated is not replaced,
+	 * nor is the fabric reconfigured while its state is unknown.
+	 */
+	ret = altera_fpga_status_read(dev, ALTERA_SDM_CMD_CONFIG_STATUS, status);
+	if (ret != 0) {
+		return ret;
 	}
 
-	/* Ignoring the return value to return bridge reset status */
-	if (svc_client_close(dev)) {
-		LOG_ERR("Unregistering & Closing failed");
+	if (altera_fpga_status_decode(status) == 0) {
+		ret = altera_fpga_isolate(dev);
+		if (ret != 0) {
+			return ret;
+		}
 	}
+
+	/* TF-A programs the SDM address remapper on this call, as U-Boot relies on */
+	ret = altera_fpga_smc(dev, SMC_FUNC_ID_FPGA_CONFIG_START, start_args,
+			      ARRAY_SIZE(start_args));
+	if (ret != 0) {
+		return ret;
+	}
+
+	/* The call above starts a reconfiguration of its own, which is dropped */
+	ret = altera_fpga_mailbox(dev, ALTERA_SDM_CMD_CANCEL, NULL, 0, NULL, 0,
+				  ALTERA_FPGA_CMD_TIMEOUT);
+	if (ret < 0) {
+		return ret;
+	}
+
+	if (ret != 0 && ret != ALTERA_SDM_RESP_NO_VALID_RESP && ret != ALTERA_SDM_RESP_ERROR) {
+		LOG_ERR("CANCEL failed: error 0x%x", ret);
+		return -EIO;
+	}
+
+	ret = altera_fpga_mailbox(dev, ALTERA_SDM_CMD_RECONFIG, NULL, 0, resp, ARRAY_SIZE(resp),
+				  ALTERA_FPGA_CMD_TIMEOUT);
+	if (ret < 0) {
+		return ret;
+	}
+
+	if (ret != 0 || resp[ALTERA_FPGA_RECONFIG_COUNT] == 0U ||
+	    resp[ALTERA_FPGA_RECONFIG_BLOCK] == 0U) {
+		LOG_ERR("RECONFIG failed: error 0x%x", ret);
+		return -EIO;
+	}
+
+	data->block_size_max = resp[ALTERA_FPGA_RECONFIG_BLOCK];
+
+	return 0;
+}
+
+/*
+ * Hand len bytes at phys to the SDM, which reads them from DRAM, in blocks of
+ * at most the size it accepts. The SDM has consumed them on return.
+ */
+static int altera_fpga_send(const struct device *dev, uintptr_t phys, uint32_t len)
+{
+	struct altera_fpga_data *data = dev->data;
+	uint32_t sdm_addr = (uint32_t)(phys - ALTERA_FPGA_SDM_DRAM_BASE);
+	const uint32_t cmd = ALTERA_SDM_CMD_RECONFIG_DATA | ALTERA_SDM_INDIRECT;
+	uint32_t args[] = {ALTERA_FPGA_RECONFIG_DATA_FORMAT, 0U, 0U};
+	int ret;
+
+	sys_cache_data_flush_range((void *)phys, len);
+
+	for (uint32_t off = 0; off < len; off += args[2]) {
+		args[1] = sdm_addr + off;
+		args[2] = MIN(len - off, data->block_size_max);
+
+		ret = altera_fpga_mailbox(dev, cmd, args, ARRAY_SIZE(args), NULL, 0,
+					  ALTERA_FPGA_DATA_TIMEOUT);
+		if (ret != 0) {
+			LOG_ERR("RECONFIG_DATA failed at offset %u (%d)", off, ret);
+			return (ret < 0) ? ret : -EIO;
+		}
+	}
+
+	return 0;
+}
+
+/* Wait for the configuration and enable the bridges, or give the reconfiguration up */
+static int altera_fpga_reconfig_end(const struct device *dev, int ret)
+{
+	if (ret != 0) {
+		(void)altera_fpga_mailbox(dev, ALTERA_SDM_CMD_CANCEL, NULL, 0, NULL, 0,
+					  ALTERA_FPGA_CMD_TIMEOUT);
+		return ret;
+	}
+
+	ret = -EINPROGRESS;
+	for (uint32_t i = 0; i < ALTERA_FPGA_RECONFIG_POLL_COUNT && ret == -EINPROGRESS; i++) {
+		k_sleep(ALTERA_FPGA_RECONFIG_POLL_INTERVAL);
+		ret = altera_fpga_state(dev, ALTERA_SDM_CMD_RECONFIG_STATUS);
+	}
+
+	if (ret == -EINPROGRESS) {
+		LOG_ERR("Configuration did not complete");
+		return -ETIMEDOUT;
+	}
+
+	if (ret != 0) {
+		return ret;
+	}
+
+	return altera_fpga_on(dev);
+}
+
+/* The SDM reads the bitstream itself, from the first 4 GiB of DRAM */
+static int altera_fpga_check_buffer(uintptr_t phys, uint32_t len)
+{
+	if (phys < ALTERA_FPGA_SDM_DRAM_BASE ||
+	    (uint64_t)(phys - ALTERA_FPGA_SDM_DRAM_BASE) + len > BIT64(32)) {
+		return -EFAULT;
+	}
+
+	if (!IS_ALIGNED(phys, ALTERA_FPGA_SDM_DATA_ALIGN)) {
+		LOG_ERR("Bitstream buffer is not %u-byte aligned", ALTERA_FPGA_SDM_DATA_ALIGN);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+#if defined(CONFIG_FPGA_LOAD_STREAM)
+static int altera_fpga_stream_end(const struct device *dev, int ret)
+{
+	struct altera_fpga_data *data = dev->data;
+
+	ret = altera_fpga_reconfig_end(dev, ret);
+	data->streaming = false;
+	k_mutex_unlock(&data->load_lock);
 
 	return ret;
 }
 
+static int altera_fpga_stream_begin(const struct device *dev)
+{
+	struct altera_fpga_data *data = dev->data;
+	int ret;
+
+	if (k_mutex_lock(&data->load_lock, K_NO_WAIT) != 0) {
+		return -EBUSY;
+	}
+
+	ret = altera_fpga_reconfig_begin(dev);
+	if (ret == 0 && MAX(CONFIG_FPGA_LOAD_STREAM_BLOCK_SIZE, sizeof(altera_fpga_first_block)) >
+				data->block_size_max) {
+		LOG_ERR("Stream or first block size exceeds the SDM block size %u",
+			data->block_size_max);
+		ret = -EINVAL;
+	}
+
+	if (ret != 0) {
+		(void)altera_fpga_reconfig_end(dev, ret);
+		k_mutex_unlock(&data->load_lock);
+		return ret;
+	}
+
+	data->first_len = 0U;
+	data->first_sent = false;
+	data->streaming = true;
+
+	return 0;
+}
+
+/* Collect the start of the stream; returns the number of bytes taken from buf */
+static int altera_fpga_stream_first(const struct device *dev, const uint8_t *buf, uint32_t len,
+				    bool last)
+{
+	struct altera_fpga_data *data = dev->data;
+	uint32_t take = MIN(len, sizeof(altera_fpga_first_block) - data->first_len);
+	int ret;
+
+	/* The last call of a stream can come without data */
+	if (take > 0U) {
+		memcpy(&altera_fpga_first_block[data->first_len], buf, take);
+		data->first_len += take;
+	}
+
+	if (data->first_len < sizeof(altera_fpga_first_block) && !last) {
+		return (int)take;
+	}
+
+	if (data->first_len > 0U) {
+		ret = altera_fpga_send(dev, (uintptr_t)altera_fpga_first_block, data->first_len);
+		if (ret != 0) {
+			return ret;
+		}
+	}
+
+	data->first_sent = true;
+
+	return (int)take;
+}
+
+/* One block of a stream: a full block continues it, a shorter one ends it */
+static int altera_fpga_stream_block(const struct device *dev, const uint8_t *buf, uint32_t len)
+{
+	struct altera_fpga_data *data = dev->data;
+	bool last = len < CONFIG_FPGA_LOAD_STREAM_BLOCK_SIZE;
+	int ret;
+
+	if (!data->streaming) {
+		ret = altera_fpga_stream_begin(dev);
+		if (ret != 0) {
+			return ret;
+		}
+	}
+
+	if (!data->first_sent) {
+		ret = altera_fpga_stream_first(dev, buf, len, last);
+		if (ret < 0) {
+			return altera_fpga_stream_end(dev, ret);
+		}
+
+		buf += ret;
+		len -= (uint32_t)ret;
+	}
+
+	if (len > 0U) {
+		ret = altera_fpga_check_buffer((uintptr_t)buf, len);
+		if (ret == 0) {
+			ret = altera_fpga_send(dev, (uintptr_t)buf, len);
+		}
+
+		if (ret != 0) {
+			return altera_fpga_stream_end(dev, ret);
+		}
+	}
+
+	return last ? altera_fpga_stream_end(dev, 0) : 0;
+}
+
+/* One fpga_load() call of a stream */
+static int altera_fpga_load_stream(const struct device *dev, const uint8_t *buf, uint32_t len)
+{
+	struct altera_fpga_data *data = dev->data;
+	int ret;
+
+	if (buf == NULL && len != 0U) {
+		return -EFAULT;
+	}
+
+	/*
+	 * The thread that started a stream holds the lock until the stream
+	 * ends, so only that thread gets it again here and continues the
+	 * stream; the stream state is read with the lock held.
+	 */
+	if (k_mutex_lock(&data->load_lock, K_NO_WAIT) != 0) {
+		return -EBUSY;
+	}
+
+	ret = altera_fpga_stream_block(dev, buf, len);
+	k_mutex_unlock(&data->load_lock);
+
+	return ret;
+}
+#endif /* CONFIG_FPGA_LOAD_STREAM */
+
+/*
+ * Full reconfiguration: bridges off, bitstream, bridges on. The SDM reads the
+ * bitstream from the buffer of the caller, which is written back from the
+ * cache first.
+ */
+static int altera_fpga_load(const struct device *dev, uint32_t *image_ptr, uint32_t img_size)
+{
+	struct altera_fpga_data *data = dev->data;
+	uintptr_t phys = (uintptr_t)image_ptr;
+	int ret;
+
+#if defined(CONFIG_FPGA_LOAD_STREAM)
+	if (data->streaming || img_size == CONFIG_FPGA_LOAD_STREAM_BLOCK_SIZE) {
+		return altera_fpga_load_stream(dev, (const uint8_t *)image_ptr, img_size);
+	}
+#endif
+
+	if (image_ptr == NULL) {
+		return -EFAULT;
+	}
+
+	if (img_size == 0U) {
+		return -ENOSR;
+	}
+
+	ret = altera_fpga_check_buffer(phys, img_size);
+	if (ret != 0) {
+		return ret;
+	}
+
+	if (k_mutex_lock(&data->load_lock, K_NO_WAIT) != 0) {
+		return -EBUSY;
+	}
+
+	ret = altera_fpga_reconfig_begin(dev);
+	if (ret == 0) {
+		ret = altera_fpga_send(dev, phys, img_size);
+	}
+
+	ret = altera_fpga_reconfig_end(dev, ret);
+	k_mutex_unlock(&data->load_lock);
+
+	return ret;
+}
+
+static enum FPGA_status altera_fpga_get_status(const struct device *dev)
+{
+	if (altera_fpga_state(dev, ALTERA_SDM_CMD_CONFIG_STATUS) != 0) {
+		return FPGA_STATUS_INACTIVE;
+	}
+
+	return FPGA_STATUS_ACTIVE;
+}
+
+static const char *altera_fpga_get_info(const struct device *dev)
+{
+	ARG_UNUSED(dev);
+
+	return "Intel SoCFPGA Agilex FPGA (full reconfig; bridges in load)";
+}
+
 static int altera_fpga_init(const struct device *dev)
 {
-	if (!dev) {
-		LOG_ERR("No such device found");
+	const struct altera_fpga_config *config = dev->config;
+	struct altera_fpga_data *data = dev->data;
+
+	if (!device_is_ready(config->sdm)) {
+		LOG_ERR("SDM device not ready");
 		return -ENODEV;
 	}
 
-	struct fpga_bridge_dev_data *const data = (struct fpga_bridge_dev_data *const)(dev->data);
-
-	data->mailbox_smc_dev = sip_svc_get_controller("smc");
-	if (!data->mailbox_smc_dev) {
-		LOG_ERR("Arm SiP service not found");
-		return -ENODEV;
-	}
-
-	data->mailbox_client_token = sip_svc_register(data->mailbox_smc_dev, NULL);
-	if (data->mailbox_client_token == SIP_SVC_ID_INVALID) {
-		data->mailbox_smc_dev = NULL;
-		LOG_ERR("Mailbox client register fail");
-		return -EINVAL;
-	}
+	k_mutex_init(&data->load_lock);
 
 	return 0;
 }
@@ -483,15 +578,26 @@ static int altera_fpga_init(const struct device *dev)
 static DEVICE_API(fpga, altera_fpga_api) = {
 	.on = altera_fpga_on,
 	.off = altera_fpga_off,
+	.get_status = altera_fpga_get_status,
+	.get_info = altera_fpga_get_info,
+	.load = altera_fpga_load,
 };
 
-#define CREATE_ALTERA_FPGA_BRIDGE_DEV(inst)						\
-	static struct fpga_bridge_dev_data fpga_bridge_data_##inst;		\
-	DEVICE_DT_INST_DEFINE(inst,						\
-			altera_fpga_init,					\
-			NULL, &fpga_bridge_data_##inst,				\
-			NULL, POST_KERNEL,			\
-			CONFIG_FPGA_INIT_PRIORITY,				\
-			&altera_fpga_api);					\
+#define ALTERA_FPGA_CHILD(node_id)                                                                 \
+	IF_ENABLED(DT_NODE_HAS_PROP(node_id, compatible), (DEVICE_DT_GET(node_id),))
 
-DT_INST_FOREACH_STATUS_OKAY(CREATE_ALTERA_FPGA_BRIDGE_DEV);
+#define ALTERA_FPGA_DEVICE_DEFINE(inst)                                                            \
+	static const struct device *const altera_fpga_children_##inst[] = {                        \
+		DT_INST_FOREACH_CHILD_STATUS_OKAY(inst, ALTERA_FPGA_CHILD) NULL,                   \
+	};                                                                                         \
+	static const struct altera_fpga_config altera_fpga_config_##inst = {                       \
+		.sdm = DEVICE_DT_GET(DT_INST_PHANDLE(inst, firmware)),                             \
+		.children = altera_fpga_children_##inst,                                           \
+		.num_children = ARRAY_SIZE(altera_fpga_children_##inst),                           \
+	};                                                                                         \
+	static struct altera_fpga_data altera_fpga_data_##inst;                                    \
+	DEVICE_DT_INST_DEFINE(inst, altera_fpga_init, NULL, &altera_fpga_data_##inst,              \
+			      &altera_fpga_config_##inst, POST_KERNEL, CONFIG_FPGA_INIT_PRIORITY,  \
+			      &altera_fpga_api);
+
+DT_INST_FOREACH_STATUS_OKAY(ALTERA_FPGA_DEVICE_DEFINE)
