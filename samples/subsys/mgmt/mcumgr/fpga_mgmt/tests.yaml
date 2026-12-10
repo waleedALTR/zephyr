@@ -1,0 +1,17 @@
+sample:
+  name: FPGA management over MCUmgr
+  description: Upload FPGA images to FPGA slots and load them with MCUmgr
+common:
+  tags:
+    - fpga
+    - mgmt
+    - mcumgr
+  build_only: true
+tests:
+  sample.mgmt.mcumgr.fpga_mgmt:
+    platform_allow:
+      - native_sim
+      - native_sim/native/64
+      - intel_socfpga_agilex5_socdk
+    integration_platforms:
+      - native_sim
