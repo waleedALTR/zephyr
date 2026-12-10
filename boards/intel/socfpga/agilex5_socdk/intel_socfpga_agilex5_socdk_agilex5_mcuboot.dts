@@ -11,6 +11,9 @@
  */
 / {
 	chosen {
+		/* MCUboot image slots, not memory mapped */
+		zephyr,flash = &qspi;
+		zephyr,flash-controller = &qspi;
 		zephyr,sram = &image_ram;
 		mcuboot,image-ram = &image_ram;
 	};

@@ -18,6 +18,10 @@
 		zephyr,sram = &mem0;
 		/* Scratch RAM for net tftp get_ddr/put_ddr and flash mem_read/mem_write */
 		zephyr,staging-ram = &low_ddr;
+		zephyr,fpga = &fpga0;
+		/* The FPGA slot that is loaded at boot */
+		zephyr,fpga-bitstream-partition = &fpga_slot0_partition;
+		zephyr,settings-partition = &settings_partition;
 	};
 
 	aliases {
@@ -75,6 +79,8 @@
 };
 
 &qspi {
+	status = "okay";
+
 	flash0: flash@0 {
 		compatible = "micron,mt25qu02g";
 		reg = <0>;
@@ -85,5 +91,53 @@
 		address-byte = <2>;
 		bytes-per-block = <16>;
 		status = "okay";
+	};
+
+	/*
+	 * Offsets inside the 256 MiB flash. The flash device is the controller,
+	 * so the partitions are its children.
+	 */
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		/* The FIP: TF-A BL31 and the image it starts */
+		boot_partition: partition@3c00000 {
+			label = "fip";
+			reg = <0x03c00000 DT_SIZE_M(8)>;
+		};
+
+		/* MCUboot image slots */
+		slot0_partition: partition@4400000 {
+			label = "image-0";
+			reg = <0x04400000 DT_SIZE_M(8)>;
+		};
+
+		slot1_partition: partition@4c00000 {
+			label = "image-1";
+			reg = <0x04c00000 DT_SIZE_M(8)>;
+		};
+
+		fpga_slot0_partition: partition@5400000 {
+			label = "fpga-0";
+			reg = <0x05400000 DT_SIZE_M(8)>;
+		};
+
+		fpga_slot1_partition: partition@5c00000 {
+			label = "fpga-1";
+			reg = <0x05c00000 DT_SIZE_M(8)>;
+		};
+
+		/* Settings: the FPGA slot that is loaded at boot */
+		settings_partition: partition@6400000 {
+			label = "settings";
+			reg = <0x06400000 DT_SIZE_M(1)>;
+		};
+
+		qspi_storage_partition: partition@6500000 {
+			label = "qspi-storage";
+			reg = <0x06500000 DT_SIZE_M(155)>;
+		};
 	};
 };
