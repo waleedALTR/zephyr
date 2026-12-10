@@ -80,6 +80,7 @@
 	sip_smc: smc {
 		compatible = "intel,socfpga-agilex-sip-smc";
 		method = "smc";
+		shared-memory = <&mbox_shm>;
 		zephyr,num-clients = <2>;
 		status = "disabled";
 	};
@@ -480,6 +481,12 @@
 		compatible = "zephyr,memory-region", "mmio-sram";
 		reg = <0x82000000 0x10000>;
 		zephyr,memory-region = "MBOX_DDR";
+	};
+
+	/* Mailbox commands and responses of the SiP SMC driver, shared with TF-A */
+	mbox_shm: memory@82010000 {
+		compatible = "mmio-sram";
+		reg = <0x82010000 0x10000>;
 	};
 
 	/* Rest of the HPS low DDR window, up to 0x100000000, after the Zephyr-reserved range. */

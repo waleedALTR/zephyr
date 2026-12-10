@@ -39,5 +39,5 @@ CONFIG_PM_CPU_OPS_PSCI=y
 CONFIG_SMP=y
 CONFIG_MP_MAX_NUM_CPUS=4
 
-# Increase translation tables to support QSPI
-CONFIG_MAX_XLAT_TABLES=16
+# Increase translation tables to support QSPI and the SiP SMC shared memory
+CONFIG_MAX_XLAT_TABLES=24
