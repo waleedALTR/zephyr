@@ -59,6 +59,7 @@ static bool intel_sip_smc_plat_func_id_valid(const struct device *dev, uint32_t 
 	if (command == SIP_SVC_PROTO_CMD_SYNC) {
 		/* Synchronous SMC Function IDs */
 		switch (func_id) {
+		case SMC_FUNC_ID_FPGA_CONFIG_START:
 		case SMC_FUNC_ID_GET_SVC_VERSION:
 		case SMC_FUNC_ID_REG_READ:
 		case SMC_FUNC_ID_REG_WRITE:
