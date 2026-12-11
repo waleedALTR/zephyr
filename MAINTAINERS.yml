@@ -2080,7 +2080,9 @@ Documentation Infrastructure:
     - drivers/fpga/
     - dts/bindings/fpga/
     - include/zephyr/drivers/fpga.h
+    - include/zephyr/mgmt/fpga_mgr/
     - samples/drivers/fpga/
+    - subsys/mgmt/fpga_mgr/
     - tests/drivers/build_all/fpga/
   labels:
     - "area: FPGA"
