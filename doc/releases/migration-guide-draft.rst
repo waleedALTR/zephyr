@@ -62,6 +62,14 @@ Ethernet
   the Ethernet drivers that need a PHY driver. Out-of-tree Ethernet drivers that use a PHY driver
   must select it as well. (:github:`120871`)
 
+FPGA
+====
+
+* :dtcompatible:`altr,socfpga-agilex-bridge` nodes need the new ``firmware`` property, a phandle
+  to the :dtcompatible:`altr,socfpga-sdm` node, which the SoC devicetree files provide. The driver
+  sends its commands through the Secure Device Manager driver, which it selects, and no longer
+  registers with the SiP SVC service itself.
+
 OPAMP
 =====
 

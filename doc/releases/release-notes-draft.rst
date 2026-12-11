@@ -78,6 +78,28 @@ New APIs and options
     * :c:func:`bt_hids_report_get`
     * :c:func:`bt_hids_send_report`
 
+* FPGA
+
+  * :kconfig:option:`CONFIG_FPGA_LOAD_STREAM`
+  * :kconfig:option:`CONFIG_FPGA_LOAD_STREAM_BLOCK_SIZE`
+
+* Management
+
+  * FPGA bitstream management
+
+    * :c:func:`fpga_mgr_load`
+    * :c:struct:`fpga_mgr_loader`
+    * :c:struct:`fpga_mgr_img_loader`
+    * :c:struct:`fpga_mgr_fs_loader`
+    * :c:func:`fpga_mgr_img_info`
+    * :c:func:`fpga_mgr_img_boot_slot_set`
+    * :kconfig:option:`CONFIG_FPGA_MGR`
+    * :kconfig:option:`CONFIG_FPGA_MGR_LOAD_ON_BOOT`
+
+  * MCUmgr
+
+    * :kconfig:option:`CONFIG_MCUMGR_GRP_FPGA`
+
 .. zephyr-keep-sorted-stop
 
 .. _boards_added_in_zephyr_4_6:
@@ -106,12 +128,22 @@ New Drivers
   Same as above, this will also be recomputed at the time of the release.
   Just link the driver, further details go in the binding description
 
+* Firmware
+
+  * :dtcompatible:`altr,socfpga-sdm`
+
+* FPGA
+
+  * :dtcompatible:`zephyr,fake-fpga`
+
 New Samples
 ***********
 
 ..
   Same as above, this will also be recomputed at the time of the release.
   Just link the sample, further details go in the sample documentation itself.
+
+* :zephyr:code-sample:`fpga-mgmt`
 
 Libraries / Subsystems
 **********************
@@ -120,6 +152,19 @@ Libraries / Subsystems
 
   * Added a HID Service server (:kconfig:option:`CONFIG_BT_HIDS`), the service
     the HID Device role of the HID over GATT Profile is built on.
+
+* Management
+
+  * Added FPGA bitstream management (:kconfig:option:`CONFIG_FPGA_MGR`), which loads a bitstream
+    from an image in a flash partition or from a file into the FPGA, from the application or at
+    boot. With a driver that takes a bitstream as a stream
+    (:kconfig:option:`CONFIG_FPGA_LOAD_STREAM`) the bitstream is never held in memory as a whole.
+
+  * MCUmgr
+
+    * Added the :ref:`FPGA management group <mcumgr_smp_group_62>`, which uploads FPGA images to
+      FPGA slots, lists and erases them, loads one into the FPGA and selects the one loaded at
+      boot.
 
 Other notable changes
 *********************
