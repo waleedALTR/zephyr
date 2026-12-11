@@ -1,0 +1,49 @@
+/*
+ * Copyright (c) 2026, Altera Corporation.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <zephyr/dt-bindings/input/input-event-codes.h>
+
+/ {
+	aliases {
+		sw0 = &pio_button0;
+	};
+};
+
+&sip_smc {
+	status = "okay";
+};
+
+/*
+ * The PIO core is in the FPGA fabric and usable only once it is configured,
+ * so it and the key device built on it are child nodes of the bridges node
+ * with zephyr,deferred-init: the FPGA driver initializes them after the load,
+ * in this order.
+ */
+&fpga0 {
+	status = "okay";
+
+	fpga_pio_button0: button_pio@20010060 {
+		compatible = "altr,pio-1.0";
+		reg = <0x20010060 0x20>;
+		direction = "input";
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_SPI 17 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		status = "okay";
+		zephyr,deferred-init;
+	};
+
+	fpga_keys {
+		compatible = "gpio-keys";
+		zephyr,deferred-init;
+
+		pio_button0: pio_button0 {
+			gpios = <&fpga_pio_button0 0 GPIO_ACTIVE_LOW>;
+			label = "FPGA Fabric PIO Button 0";
+			zephyr,code = <INPUT_KEY_0>;
+		};
+	};
+};
